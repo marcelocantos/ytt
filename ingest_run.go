@@ -4,6 +4,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,6 +30,7 @@ type ingestRun struct {
 	dry, spendLimited, deferred   bool
 	discoveryFailures             int
 	issues                        []string
+	dryFeeds                      []dryFeed
 	concurrency, analyzeWorkers   int
 	batch, watchdog, staleDays    int
 }
@@ -95,9 +97,6 @@ parsed:
 		r.log("analyze-only: skipping YouTube discovery (disk scan follows)")
 	}
 	stamp := filepath.Join(r.state, "last-ingest")
-	if err := seedIngestStamp(stamp, time.Now()); err != nil {
-		return r.abort("could not seed ingest liveness stamp: " + err.Error())
-	}
 	pending, err := r.pendingAnalysis()
 	if err != nil {
 		r.issue(err.Error())
@@ -106,7 +105,13 @@ parsed:
 	if r.dry {
 		r.log("dry run: channels file = %s", r.channels)
 		r.log("dry run: %d video(s) would be downloaded, %d pending analysis", len(downloads), len(pending))
-		r.checkStaleness(stamp)
+		// A missing stamp is not "ingested just now". Seeding it here would
+		// start the staleness clock and hide a pipeline that has never run.
+		if _, err := os.Stat(stamp); errors.Is(err, os.ErrNotExist) {
+			r.log("dry run: no liveness stamp at %s", stamp)
+		} else {
+			r.checkStaleness(stamp)
+		}
 		if len(downloads) > 0 {
 			fmt.Fprintln(stdout, "# download\n"+strings.Join(downloads, "\n"))
 		}
@@ -114,6 +119,9 @@ parsed:
 			fmt.Fprintln(stdout, "# analyze\n"+strings.Join(pending, "\n"))
 		}
 		return r.finish(fmt.Sprintf("dry run, %d to download, %d to analyze", len(downloads), len(pending)))
+	}
+	if err := seedIngestStamp(stamp, time.Now()); err != nil {
+		return r.abort("could not seed ingest liveness stamp: " + err.Error())
 	}
 	if len(downloads) == 0 && (r.stage == downloadStage || len(pending) == 0) {
 		r.checkStaleness(stamp)
@@ -189,13 +197,15 @@ func (r *ingestRun) prepare() error {
 			return err
 		}
 	}
-	for _, name := range []string{".processed", ".download-failed"} {
-		f, err := os.OpenFile(filepath.Join(r.root, name), os.O_CREATE|os.O_WRONLY, 0o644)
-		if err != nil {
-			return err
-		}
-		if err := f.Close(); err != nil {
-			return err
+	if !r.dry {
+		for _, name := range []string{".processed", ".download-failed"} {
+			f, err := os.OpenFile(filepath.Join(r.root, name), os.O_CREATE|os.O_WRONLY, 0o644)
+			if err != nil {
+				return err
+			}
+			if err := f.Close(); err != nil {
+				return err
+			}
 		}
 	}
 	r.logFile, err = os.OpenFile(r.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)

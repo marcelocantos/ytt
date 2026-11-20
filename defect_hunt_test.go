@@ -1,0 +1,776 @@
+// Copyright 2026 Marcelo Cantos
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestChannelWalkBoundariesAndResume(t *testing.T) {
+	for _, count := range []int{0, 1, 49, 50, 51, 351} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			root := t.TempDir()
+			channelDir := filepath.Join(root, ".channels")
+			mustReview(t, os.Mkdir(channelDir, 0o755))
+			marker := filepath.Join(channelDir, "boundary")
+			ledger := filepath.Join(root, ".processed")
+			rejections := filepath.Join(root, ".download-failed")
+			const cursor = "CURSOR00001"
+			mustReview(t, os.WriteFile(marker, []byte(cursor+"\n"), 0o644))
+			mustReview(t, os.WriteFile(ledger, []byte(cursor+"\n"), 0o644))
+			log, err := os.Create(filepath.Join(root, "log"))
+			mustReview(t, err)
+			defer log.Close()
+			bin := t.TempDir()
+			feed := filepath.Join(bin, "feed")
+			writeFake(t, bin, "yt-dlp", "#!/bin/sh\ncat "+shellQuote(feed)+"\n")
+			writeFakeTimeout(t, bin)
+			t.Setenv("PATH", bin+":/usr/bin:/bin")
+
+			var ids []string
+			for n := range count {
+				ids = append(ids, fmt.Sprintf("V%010d", n))
+			}
+			remaining := slices.Clone(ids)
+			var skipped []string
+			for n := range 50 {
+				id := fmt.Sprintf("R%010d", n)
+				mustReview(t, appendIngestID(rejections, id))
+				skipped = append(skipped, id+"\tNA")
+			}
+			for tick := 0; ; tick++ {
+				if tick > 1+count/50 {
+					t.Fatal("feed did not drain")
+				}
+				lines := slices.Clone(skipped)
+				for _, id := range ids {
+					lines = append(lines, id+"\tNA")
+					if id == ids[0] {
+						lines = append(lines, id+"\tNA", "junk", "MEMBER00001\tsubscriber_only")
+					}
+				}
+				if count != 351 || tick == 0 {
+					lines = append(lines, cursor+"\tNA", "HISTORY0001\tNA")
+				}
+				mustReview(t, os.WriteFile(feed, []byte(strings.Join(lines, "\n")), 0o644))
+				processed, err := readIngestSet(ledger)
+				mustReview(t, err)
+				rejected, err := readIngestSet(rejections)
+				mustReview(t, err)
+				r := &ingestRun{root: root, state: root, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{}}
+				prior := mustRead(marker)
+				mustReview(t, r.discoverChannel(marker, "boundary", "https://example.test/feed", processed, rejected))
+				got, err := readIngestLines(marker + ".discovered")
+				mustReview(t, err)
+				want := remaining[:min(len(remaining), 50)]
+				if !slices.Equal(got, want) {
+					t.Fatalf("tick %d: got %v, want %v", tick, got, want)
+				}
+				if partial := isRegularFile(marker + ".discovered.partial"); partial != (len(remaining) > 50) {
+					t.Fatalf("tick %d: partial = %v, remaining %d", tick, partial, len(remaining))
+				}
+				if count == 351 && tick == 0 {
+					// The process stops after part of the batch lands, before
+					// advanceIngestCursors consumes its saved state.
+					for _, id := range want[:16] {
+						mustReview(t, appendIngestID(ledger, id))
+					}
+					removed := remaining[20]
+					ids = slices.DeleteFunc(ids, func(id string) bool { return id == removed })
+					remaining = slices.Clone(ids[16:])
+					slices.Reverse(ids)
+					slices.Reverse(remaining)
+					continue
+				}
+				for _, id := range got {
+					mustReview(t, appendIngestID(ledger, id))
+				}
+				mustReview(t, advanceIngestCursors(root, func(string) {}))
+				if len(remaining) <= 50 {
+					if len(got) != 0 {
+						prior = got[0]
+					}
+					if final := mustRead(marker); final != prior {
+						t.Fatalf("cursor = %q, want %q", final, prior)
+					}
+					break
+				}
+				if final := mustRead(marker); final != prior {
+					t.Fatalf("partial walk advanced the cursor to %q", final)
+				}
+				remaining = remaining[len(got):]
+			}
+		})
+	}
+}
+
+func TestChannelWalkClearsRemovedInterruptedDiscoveries(t *testing.T) {
+	root := t.TempDir()
+	marker := filepath.Join(root, "channel")
+	mustReview(t, os.WriteFile(marker, []byte("CURSOR00001\n"), 0o644))
+	mustReview(t, os.WriteFile(marker+".discovered", []byte("REMOVED0001\n"), 0o644))
+	mustReview(t, os.WriteFile(marker+".discovered.partial", nil, 0o644))
+	bin := t.TempDir()
+	writeFake(t, bin, "yt-dlp", "#!/bin/sh\nprintf 'CURSOR00001\\tNA\\n'\n")
+	writeFakeTimeout(t, bin)
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	log, err := os.Create(filepath.Join(root, "log"))
+	mustReview(t, err)
+	defer log.Close()
+	r := &ingestRun{root: root, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{}}
+	mustReview(t, r.discoverChannel(marker, "channel", "https://example.test/feed", map[string]bool{"CURSOR00001": true}, nil))
+	for _, suffix := range []string{".discovered", ".discovered.partial"} {
+		if _, err := os.Stat(marker + suffix); !os.IsNotExist(err) {
+			t.Fatalf("interrupted walk left stale %s: %v", suffix, err)
+		}
+	}
+}
+
+func mustReview(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestChannelWalkLimitDoesNotSkipUnseenVideos(t *testing.T) {
+	root := t.TempDir()
+	bin := t.TempDir()
+	feed := filepath.Join(t.TempDir(), "feed")
+	var ids []string
+	for i := 1; i <= 55; i++ {
+		ids = append(ids, fmt.Sprintf("V%010d", i)) // newest first
+	}
+	cursor := "C0000000001"
+	if err := os.WriteFile(feed, []byte(strings.Join(append(ids, cursor), "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeFake(t, bin, "yt-dlp", "#!/bin/sh\nwhile IFS= read -r id; do printf '%s\\tNA\\n' \"$id\"; done < "+shellQuote(feed)+"\n")
+	writeFakeTimeout(t, bin)
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	log, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	r := &ingestRun{root: root, state: root, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{}}
+	if err := os.MkdirAll(filepath.Join(root, ".channels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, ".channels", "limitchan")
+	if err := os.WriteFile(marker, []byte(cursor+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".processed"), []byte(cursor+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.discoverChannel(marker, "limitchan", "https://www.youtube.com/@limitchan/videos", map[string]bool{cursor: true}, map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	var ledger strings.Builder
+	ledger.WriteString(cursor + "\n")
+	processed := map[string]bool{cursor: true}
+	for _, id := range ids[:50] {
+		ledger.WriteString(id + "\n")
+		processed[id] = true
+	}
+	if err := os.WriteFile(filepath.Join(root, ".processed"), []byte(ledger.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := advanceIngestCursors(root, func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	var second bytes.Buffer
+	r.stderr = &second
+	if err := r.discoverChannel(marker, "limitchan", "https://www.youtube.com/@limitchan/videos", processed, map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(marker + ".discovered")
+	if err != nil || !strings.Contains(string(got), ids[50]) {
+		t.Fatalf("lost %s; cursor=%s discovered=%q\n%s", ids[50], mustRead(marker), got, second.String())
+	}
+}
+
+// Already-processed lines sit above the cursor on a catch-up walk. They must
+// not spend the 50-id budget, or the first unseen upload past them is never queued.
+func TestChannelWalkLimitIgnoresProcessedLines(t *testing.T) {
+	root := t.TempDir()
+	bin := t.TempDir()
+	feed := filepath.Join(t.TempDir(), "feed")
+	var processedIDs []string
+	for i := 1; i <= 50; i++ {
+		processedIDs = append(processedIDs, fmt.Sprintf("P%010d", i))
+	}
+	unseen := "U0000000001"
+	cursor := "C0000000001"
+	lines := append(append(processedIDs, unseen), cursor)
+	if err := os.WriteFile(feed, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeFake(t, bin, "yt-dlp", "#!/bin/sh\nwhile IFS= read -r id; do printf '%s\\tNA\\n' \"$id\"; done < "+shellQuote(feed)+"\n")
+	writeFakeTimeout(t, bin)
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	log, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	r := &ingestRun{root: root, state: root, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{}}
+	if err := os.MkdirAll(filepath.Join(root, ".channels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, ".channels", "seenchan")
+	if err := os.WriteFile(marker, []byte(cursor+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	processed := map[string]bool{cursor: true}
+	for _, id := range processedIDs {
+		processed[id] = true
+	}
+	if err := r.discoverChannel(marker, "seenchan", "https://www.youtube.com/@seenchan/videos", processed, map[string]bool{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(marker + ".discovered")
+	if err != nil {
+		t.Fatalf("unseen id not queued: %v", err)
+	}
+	if !strings.Contains(string(got), unseen) {
+		t.Fatalf("processed lines consumed the walk; discovered=%s", got)
+	}
+	if _, err := os.Stat(marker + ".discovered.partial"); err == nil {
+		t.Fatal("walk reached the cursor but pinned it")
+	}
+}
+
+func TestStrayMarkdownDoesNotCloseAnalysis(t *testing.T) {
+	root := t.TempDir()
+	id := "STRAY000001"
+	dir := filepath.Join(root, id)
+	if err := os.MkdirAll(filepath.Join(dir, ".transcript"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{\"title\":\"T\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("draft\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	writeFakeTimeout(t, bin)
+	writeFake(t, bin, "ytt", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+shellQuote(calls)+"\nexit 99\n")
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	log, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	w := &ingestWorker{root: root, dir: dir, id: id, ytt: filepath.Join(bin, "ytt"), timeout: "timeout", logFile: log}
+	code := w.analyze()
+	ledger, _ := os.ReadFile(filepath.Join(root, ".processed"))
+	called, _ := os.ReadFile(calls)
+	if code == 0 || strings.Contains(string(ledger), id) || len(called) == 0 {
+		t.Fatalf("closed from notes.md: exit %d ledger %q called %q", code, ledger, called)
+	}
+}
+
+func TestAcceptedSynopsisClosesWithoutRerun(t *testing.T) {
+	root := t.TempDir()
+	id := "VALID000001"
+	dir := filepath.Join(root, id)
+	if err := os.MkdirAll(filepath.Join(dir, ".transcript"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{\"title\":\"T\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("draft\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "topic.md"), []byte(synopsisBodyForTest("T", "Fine.")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	writeFake(t, bin, "ytt", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+shellQuote(calls)+"\nexit 99\n")
+	log, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	w := &ingestWorker{root: root, dir: dir, id: id, ytt: filepath.Join(bin, "ytt"), timeout: "timeout", logFile: log}
+	if w.analyze() != 0 {
+		t.Fatal("valid synopsis was not accepted")
+	}
+	ledger, err := os.ReadFile(filepath.Join(root, ".processed"))
+	if err != nil || !strings.Contains(string(ledger), id) {
+		t.Fatalf("ledger = %q (%v)", ledger, err)
+	}
+	called, _ := os.ReadFile(calls)
+	if len(called) != 0 {
+		t.Fatalf("synopsis rerun: %s", called)
+	}
+}
+
+func TestNewlineMarkdownDoesNotCloseAnalysis(t *testing.T) {
+	root := t.TempDir()
+	id := "BLANK000001"
+	dir := filepath.Join(root, id)
+	if err := os.MkdirAll(filepath.Join(dir, ".transcript"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{\"title\":\"T\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	writeFakeTimeout(t, bin)
+	writeFake(t, bin, "ytt", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+shellQuote(calls)+"\nexit 99\n")
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	log, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	w := &ingestWorker{root: root, dir: dir, id: id, ytt: filepath.Join(bin, "ytt"), timeout: "timeout", logFile: log}
+	if code := w.analyze(); code == 0 {
+		t.Fatalf("a single newline sealed analysis, exit %d", code)
+	}
+	ledger, _ := os.ReadFile(filepath.Join(root, ".processed"))
+	if strings.Contains(string(ledger), id) {
+		t.Fatalf("ledger = %q", ledger)
+	}
+}
+
+func TestIndexPrefersContractSynopsisOverStrayMarkdown(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "PREFER00001")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(`{"title":"T","channel":"c","upload_date":"20261120","duration":10}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("draft\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "topic.md"), []byte(synopsisBodyForTest("T", "The real summary.")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := collectRows(root)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(err, len(rows))
+	}
+	if !strings.Contains(rows[0].row, "topic.md") || strings.Contains(rows[0].row, "notes.md") {
+		t.Fatalf("stray file won: %s", rows[0].row)
+	}
+}
+
+func TestDryRunWritesNoSkipLedgerOrLivenessStamp(t *testing.T) {
+	root := t.TempDir()
+	state := t.TempDir()
+	bin := t.TempDir()
+	writeFakeTimeout(t, bin)
+	writeFake(t, bin, "yq", "#!/bin/sh\nexit 0\n")
+	mocks, err := filepath.Abs("scripts/playlist-ingest/tests/mocks")
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels := filepath.Join(t.TempDir(), "channels.yaml")
+	if err := os.WriteFile(channels, []byte("channels: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+mocks+":/usr/bin:/bin")
+	t.Setenv("YOUTUBE_INGEST_ROOT", root)
+	t.Setenv("YOUTUBE_INGEST_STATE_DIR", state)
+	t.Setenv("YOUTUBE_INGEST_YTT_BIN", filepath.Join(mocks, "ytt"))
+	t.Setenv("YOUTUBE_INGEST_BLURTER_BIN", filepath.Join(mocks, "blurter"))
+	t.Setenv("BLURTER_LOG", filepath.Join(t.TempDir(), "blurter"))
+	t.Setenv("YOUTUBE_CHANNELS_FILE", channels)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("MOCK_YT_DLP_PLAYLIST_IDS", "MEMBER00001 PUBLIC00001")
+	t.Setenv("MOCK_YT_DLP_MEMBERS_ONLY", "MEMBER00001")
+	t.Setenv("YOUTUBE_INGEST_NETWORK_WAIT", "0")
+	t.Setenv("YOUTUBE_INGEST_ORPHAN_MIN", "0")
+	t.Setenv("YOUTUBE_INGEST_FETCH_INTERVAL_MIN", "0")
+	t.Setenv("YOUTUBE_INGEST_FETCH_INTERVAL_MAX", "0")
+
+	var stdout, stderr bytes.Buffer
+	code := runIngestPipeline([]string{"--dry-run", "--download", "https://example.test/playlist?list=TEST"}, &stdout, &stderr)
+	_, ledgerErr := os.Stat(filepath.Join(root, ".download-failed"))
+	_, stampErr := os.Stat(filepath.Join(state, "last-ingest"))
+	if !os.IsNotExist(ledgerErr) || !os.IsNotExist(stampErr) {
+		t.Fatalf("dry-run touched state: ledger=%v stamp=%v\n%s", ledgerErr, stampErr, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "PUBLIC00001") || strings.Contains(stdout.String(), "MEMBER00001") {
+		t.Fatalf("dry-run queue stdout=%s\n%s", stdout.String(), stderr.String())
+	}
+	if code != 0 || !strings.Contains(stderr.String(), "dry run: would report [ok]") {
+		t.Fatalf("dry-run exit %d\n%s", code, stderr.String())
+	}
+}
+
+func TestDryRunChannelWalkWritesNoCursor(t *testing.T) {
+	for _, count := range []int{1, 51} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			root := t.TempDir()
+			state := t.TempDir()
+			bin := t.TempDir()
+			channelDir := filepath.Join(root, ".channels")
+			marker := filepath.Join(channelDir, "drychan")
+			channels := filepath.Join(root, "channels.yaml")
+			mustReview(t, os.WriteFile(channels, []byte("channels:\n  - handle: '@drychan'\n"), 0o644))
+			var feed strings.Builder
+			for n := range count {
+				fmt.Fprintf(&feed, "V%010d\tNA\n", n)
+			}
+			if count > 1 {
+				const cursor = "CURSOR00001\n"
+				mustReview(t, os.Mkdir(channelDir, 0o755))
+				mustReview(t, os.WriteFile(marker, []byte(cursor), 0o644))
+				mustReview(t, os.WriteFile(filepath.Join(root, ".processed"), []byte(cursor), 0o644))
+				fmt.Fprint(&feed, "CURSOR00001\tNA\n")
+			}
+			feedFile := filepath.Join(bin, "feed")
+			mustReview(t, os.WriteFile(feedFile, []byte(feed.String()), 0o644))
+			writeFake(t, bin, "yt-dlp", "#!/bin/sh\nfor arg do\n  case \"$arg\" in */videos) exec cat "+shellQuote(feedFile)+";; esac\ndone\n")
+			writeFake(t, bin, "yq", "#!/bin/sh\necho @drychan\n")
+			writeFake(t, bin, "curl", "#!/bin/sh\nexit 0\n")
+			writeFakeTimeout(t, bin)
+			t.Setenv("PATH", bin+":/usr/bin:/bin")
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("YOUTUBE_INGEST_ROOT", root)
+			t.Setenv("YOUTUBE_INGEST_STATE_DIR", state)
+			t.Setenv("YOUTUBE_CHANNELS_FILE", channels)
+			t.Setenv("YOUTUBE_INGEST_YTT_BIN", "true")
+			t.Setenv("YOUTUBE_INGEST_DOWNLOAD_BATCH", "16")
+			t.Setenv("YOUTUBE_INGEST_NETWORK_WAIT", "0")
+
+			var stdout, stderr bytes.Buffer
+			code := runIngestPipeline([]string{"--dry-run", "--download", "https://example.test/playlist?list=TEST"}, &stdout, &stderr)
+			for _, suffix := range []string{".discovered", ".discovered.partial"} {
+				if _, err := os.Stat(marker + suffix); !os.IsNotExist(err) {
+					t.Fatalf("dry-run wrote %s: %v", suffix, err)
+				}
+			}
+			if count == 1 {
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatalf("dry-run wrote the cursor: %v", err)
+				}
+			} else if cursor := mustRead(marker); cursor != "CURSOR00001" {
+				t.Fatalf("dry-run changed the cursor: %q", cursor)
+			}
+			wantCode := 0
+			if count > 50 {
+				wantCode = 1
+			}
+			if code != wantCode || !strings.HasPrefix(stdout.String(), "# download\nV0000000000\n") {
+				t.Fatalf("exit = %d, queue = %q\n%s", code, &stdout, &stderr)
+			}
+		})
+	}
+}
+
+func TestCorruptLivenessStampIsUnhealthy(t *testing.T) {
+	dir := t.TempDir()
+	stamp := filepath.Join(dir, "last-ingest")
+	channels := filepath.Join(dir, "channels.yaml")
+	if err := os.WriteFile(channels, []byte("channels: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if got := staleIngestIssue(stamp, channels, 7, now); !strings.Contains(got, "nothing ingested") {
+		t.Fatalf("missing stamp: %q", got)
+	}
+	mustReview(t, os.Mkdir(stamp, 0o755))
+	if got := staleIngestIssue(stamp, channels, 7, now); !strings.Contains(got, "cannot be read") {
+		t.Fatalf("unreadable stamp: %q", got)
+	}
+	mustReview(t, os.Remove(stamp))
+	for _, body := range []string{"not-a-timestamp\n", "\n", "-1\n"} {
+		if err := os.WriteFile(stamp, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := staleIngestIssue(stamp, channels, 7, now); got == "" {
+			t.Fatalf("stamp %q produced no finding", body)
+		}
+	}
+	if err := os.WriteFile(stamp, []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := staleIngestIssue(stamp, channels, 7, now); got == "" {
+		t.Fatal("epoch stamp should still be stale")
+	}
+	fresh := now.Unix()
+	if err := os.WriteFile(stamp, []byte(fmt.Sprintf("%d\n", fresh)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := staleIngestIssue(stamp, channels, 7, now); got != "" {
+		t.Fatalf("fresh stamp looked unhealthy: %s", got)
+	}
+}
+
+func TestIndexTitleCannotBreakTheRowOrLink(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "TITLE000001")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	meta := `{"title":"[click](https://evil.example)\nsecond line","channel":"c\tname","upload_date":"20261120","duration":10,"webpage_url":"https://www.youtube.com/watch?v=TITLE000001"}`
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := "# T\n**TL;DR**: Fine.\tStill fine.\n**Caveat**: One\tpoint.\n\n## Synopsis\nBody.\n"
+	if err := os.WriteFile(filepath.Join(dir, "topic.md"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := collectRows(root)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(err, len(rows))
+	}
+	if strings.Contains(rows[0].row, "\n") || strings.Contains(rows[0].row, "\t") {
+		t.Fatalf("raw title in row: %q", rows[0].row)
+	}
+	if !strings.Contains(rows[0].row, `\[click\](https://evil.example)`) || !strings.Contains(rows[0].row, "](TITLE000001/topic.md)") {
+		t.Fatalf("link target changed: %q", rows[0].row)
+	}
+	for _, text := range []string{"c name", "Fine. Still fine.", "One point."} {
+		if !strings.Contains(rows[0].row, text) {
+			t.Fatalf("missing %q from %q", text, rows[0].row)
+		}
+	}
+}
+
+func TestUnreadableVideoDirFailsIndex(t *testing.T) {
+	root := t.TempDir()
+	hidden := filepath.Join(root, "HIDE0000001")
+	shown := filepath.Join(root, "SHOW0000001")
+	for _, dir := range []string{hidden, shown} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		body := "# T\n**TL;DR**: Fine.\n\n## Synopsis\nBody.\n"
+		if err := os.WriteFile(filepath.Join(dir, "topic.md"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(hidden, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(hidden, 0o755) })
+	if os.Geteuid() == 0 {
+		// Root can read a mode-zero directory. Exercise the Stat failure
+		// instead of letting the test pass on a readable fixture.
+		mustReview(t, os.Symlink("missing.md", filepath.Join(hidden, "unreadable.md")))
+	}
+	assertIndexReadFailure(t, root, "HIDE0000001")
+}
+
+func TestUnreadableSynopsisFailsIndexEvenWithLaterValidSynopsis(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "VIDEO000001")
+	mustReview(t, os.Mkdir(dir, 0o755))
+	mustReview(t, os.WriteFile(filepath.Join(dir, "topic.md"), []byte(synopsisBodyForTest("T", "Fine.")), 0o644))
+	notes := filepath.Join(dir, "notes.md")
+	if os.Geteuid() == 0 {
+		mustReview(t, os.Symlink(dir, notes))
+	} else {
+		mustReview(t, os.WriteFile(notes, []byte("draft\n"), 0))
+	}
+	assertIndexReadFailure(t, root, "notes.md")
+}
+
+func assertIndexReadFailure(t *testing.T, root, file string) {
+	t.Helper()
+	t.Setenv("YOUTUBE_INGEST_ROOT", root)
+	page := filepath.Join(root, "youtube-knowledge-base.md")
+	const prior = "published page\n"
+	mustReview(t, os.WriteFile(page, []byte(prior), 0o644))
+	var stdout, stderr bytes.Buffer
+	code := cmdBuildIndex(nil, &stdout, &stderr)
+	content, err := os.ReadFile(page)
+	mustReview(t, err)
+	if code != 1 || !strings.Contains(stderr.String(), file) || string(content) != prior {
+		t.Fatalf("exit %d, page preserved = %v, stderr = %q", code, string(content) == prior, stderr.String())
+	}
+}
+
+func TestExtractTLDRSurvivesALongLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.md")
+	var b strings.Builder
+	b.WriteString("# T\n")
+	b.WriteString(strings.Repeat("a", 4*1024*1024+1))
+	b.WriteString("\n**TL;DR**: The real summary.\n\n## Synopsis\nBody.\n")
+	if err := os.WriteFile(path, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := extractTLDR(path)
+	if err != nil || got != "The real summary." {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestYqFailureIsADiscoveryFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yq   string
+	}{
+		{name: "exit 1", yq: "#!/bin/sh\necho 'yq: channels.yaml is not valid YAML' >&2\nexit 1\n"},
+		{name: "missing", yq: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			bin := t.TempDir()
+			writeFakeTimeout(t, bin)
+			writeFake(t, bin, "yt-dlp", "#!/bin/sh\nprintf 'PLAY0000001\\tNA\\n'\n")
+			if tc.yq != "" {
+				writeFake(t, bin, "yq", tc.yq)
+			}
+			t.Setenv("PATH", bin+":/usr/bin:/bin")
+			channels := filepath.Join(root, "channels.yaml")
+			if err := os.WriteFile(channels, []byte("channels:\n  - handle: \"@keptchan\"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			log, err := os.Create(filepath.Join(root, "log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer log.Close()
+			var stderr bytes.Buffer
+			r := &ingestRun{root: root, state: root, channels: channels, timeout: "timeout", logFile: log, stderr: &stderr,
+				playlist: "https://example.test/playlist?list=TEST"}
+			if err := os.MkdirAll(filepath.Join(root, ".channels"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			downloads, err := r.discover()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.discoveryFailures == 0 || len(r.issues) == 0 {
+				t.Fatalf("ignored yq: downloads=%v failures=%d\n%s", downloads, r.discoveryFailures, stderr.String())
+			}
+			if tc.yq != "" {
+				const message = "yq: channels.yaml is not valid YAML"
+				logged, err := os.ReadFile(log.Name())
+				mustReview(t, err)
+				if !strings.Contains(stderr.String(), message) || !strings.Contains(string(logged), message) ||
+					!strings.Contains(strings.Join(r.issues, "\n"), message) {
+					t.Fatalf("yq message missing from log or issue: %v\n%s", r.issues, logged)
+				}
+			}
+		})
+	}
+}
+
+func TestYqEmptyChannelListIsNotAFailure(t *testing.T) {
+	root := t.TempDir()
+	bin := t.TempDir()
+	writeFakeTimeout(t, bin)
+	writeFake(t, bin, "yt-dlp", "#!/bin/sh\nprintf 'PLAY0000001\\tNA\\n'\n")
+	writeFake(t, bin, "yq", "#!/bin/sh\nexit 0\n")
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	channels := filepath.Join(root, "channels.yaml")
+	if err := os.WriteFile(channels, []byte("channels: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	r := &ingestRun{root: root, state: root, channels: channels, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{},
+		playlist: "https://example.test/playlist?list=TEST"}
+	if err := os.MkdirAll(filepath.Join(root, ".channels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.discover(); err != nil {
+		t.Fatal(err)
+	}
+	if r.discoveryFailures != 0 || len(r.issues) != 0 {
+		t.Fatalf("empty channel list looked like a yq failure: %v", r.issues)
+	}
+}
+
+func mustRead(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err.Error()
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func writeFake(t *testing.T, dir, name, body string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeFakeTimeout(t *testing.T, dir string) {
+	t.Helper()
+	writeFake(t, dir, "timeout", "#!/bin/sh\nshift 2\nexec \"$@\"\n")
+}
+
+func shellQuote(path string) string {
+	return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
+}
+
+// --dry-run holds channel feeds in memory; the queue it prints must follow
+// the order a real run reads "<handle>.discovered" files from disk, which
+// differs from plain handle order when one handle prefixes another ("ab"
+// against "ab-c": '-' sorts before '.').
+func TestDryRunChannelOrderMatchesDiscoveredFileOrder(t *testing.T) {
+	root := t.TempDir()
+	state := t.TempDir()
+	bin := t.TempDir()
+	channelDir := filepath.Join(root, ".channels")
+	mustReview(t, os.Mkdir(channelDir, 0o755))
+	channels := filepath.Join(root, "channels.yaml")
+	mustReview(t, os.WriteFile(channels, []byte("channels:\n  - handle: '@ab'\n  - handle: '@ab-c'\n"), 0o644))
+	mustReview(t, os.WriteFile(filepath.Join(channelDir, "ab"), []byte("CURSORAAAAA\n"), 0o644))
+	mustReview(t, os.WriteFile(filepath.Join(channelDir, "ab-c"), []byte("CURSORBBBBB\n"), 0o644))
+	mustReview(t, os.WriteFile(filepath.Join(root, ".processed"), []byte("CURSORAAAAA\nCURSORBBBBB\n"), 0o644))
+	feedA := filepath.Join(bin, "feed-a")
+	feedB := filepath.Join(bin, "feed-b")
+	mustReview(t, os.WriteFile(feedA, []byte("NEWAAAAAAAA\tNA\nCURSORAAAAA\tNA\n"), 0o644))
+	mustReview(t, os.WriteFile(feedB, []byte("NEWBBBBBBBB\tNA\nCURSORBBBBB\tNA\n"), 0o644))
+	writeFake(t, bin, "yt-dlp", "#!/bin/sh\nfor arg do\n  case \"$arg\" in */@ab-c/videos) exec cat "+shellQuote(feedB)+";; */@ab/videos) exec cat "+shellQuote(feedA)+";; esac\ndone\n")
+	writeFake(t, bin, "yq", "#!/bin/sh\necho @ab\necho @ab-c\n")
+	writeFake(t, bin, "curl", "#!/bin/sh\nexit 0\n")
+	writeFakeTimeout(t, bin)
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("YOUTUBE_INGEST_ROOT", root)
+	t.Setenv("YOUTUBE_INGEST_STATE_DIR", state)
+	t.Setenv("YOUTUBE_CHANNELS_FILE", channels)
+	t.Setenv("YOUTUBE_INGEST_YTT_BIN", "true")
+	t.Setenv("YOUTUBE_INGEST_DOWNLOAD_BATCH", "16")
+	t.Setenv("YOUTUBE_INGEST_NETWORK_WAIT", "0")
+
+	var stdout, stderr bytes.Buffer
+	code := runIngestPipeline([]string{"--dry-run", "--download", "https://example.test/playlist?list=TEST"}, &stdout, &stderr)
+	if want := "# download\nNEWBBBBBBBB\nNEWAAAAAAAA\n"; code != 0 || !strings.HasPrefix(stdout.String(), want) {
+		t.Fatalf("exit = %d, queue = %q, want prefix %q\n%s", code, &stdout, want, &stderr)
+	}
+}

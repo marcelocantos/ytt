@@ -35,7 +35,10 @@ func TestExtractTLDRPrefersTLDRLine(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "s.md")
 	os.WriteFile(path, []byte("# T\n**TL;DR**: The summary.\n\n## Synopsis\nBody text.\n"), 0o644)
-	got, caveat := extractTLDR(path)
+	got, caveat, err := extractTLDR(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got != "The summary." {
 		t.Errorf("got %q", got)
 	}
@@ -48,7 +51,10 @@ func TestExtractTLDRReturnsCaveat(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "s.md")
 	os.WriteFile(path, []byte("# T\n**TL;DR**: The summary.\n\n**Caveat**: Founder marketing.\n\n## Synopsis\nBody.\n"), 0o644)
-	got, caveat := extractTLDR(path)
+	got, caveat, err := extractTLDR(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got != "The summary." {
 		t.Errorf("tldr = %q", got)
 	}
@@ -62,7 +68,10 @@ func TestExtractTLDRCaveatWithFallbackSummary(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "s.md")
 	os.WriteFile(path, []byte("# T\n\n**Caveat**: Sponsored.\n\n## Synopsis\nFirst stands in. Rest dropped.\n"), 0o644)
-	got, caveat := extractTLDR(path)
+	got, caveat, err := extractTLDR(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got != "First stands in." {
 		t.Errorf("tldr = %q", got)
 	}
@@ -75,7 +84,7 @@ func TestExtractTLDRFallsBackToFirstSentence(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "s.md")
 	os.WriteFile(path, []byte("# T\n\n## Synopsis\nFirst stands in. Second is dropped.\n"), 0o644)
-	if got, _ := extractTLDR(path); got != "First stands in." {
+	if got, _, err := extractTLDR(path); err != nil || got != "First stands in." {
 		t.Errorf("got %q, want the first sentence only", got)
 	}
 }
@@ -86,8 +95,15 @@ func TestExtractTLDRStopsAtNextSection(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "s.md")
 	os.WriteFile(path, []byte("## Synopsis\n\n## Key Takeaways\nNot this.\n"), 0o644)
-	if got, _ := extractTLDR(path); got != "" {
+	if got, _, err := extractTLDR(path); err != nil || got != "" {
 		t.Errorf("got %q, want empty", got)
+	}
+}
+
+func TestExtractTLDRReturnsReadError(t *testing.T) {
+	dir := t.TempDir()
+	if _, _, err := extractTLDR(dir); err == nil {
+		t.Fatal("reading a directory succeeded")
 	}
 }
 

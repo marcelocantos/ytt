@@ -6,6 +6,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -191,13 +192,19 @@ func collectRows(root string) ([]indexRow, error) {
 		}
 		id := entry.Name()
 		dir := filepath.Join(root, id)
-		synopsis, slug := findSynopsis(dir)
+		synopsis, slug, err := findSynopsis(dir, true)
+		if err != nil {
+			return nil, fmt.Errorf("reading synopsis in %s: %w", dir, err)
+		}
 		if synopsis == "" {
 			continue
 		}
 
 		meta := readMeta(filepath.Join(dir, "meta.json"), id)
-		tldr, caveat := extractTLDR(synopsis)
+		tldr, caveat, err := extractTLDR(synopsis)
+		if err != nil {
+			return nil, fmt.Errorf("reading %s: %w", synopsis, err)
+		}
 
 		url := meta.WebpageURL
 		if url == "" {
@@ -208,7 +215,7 @@ func collectRows(root string) ([]indexRow, error) {
 			cell += formatIndexCaveat(caveat)
 		}
 		row := fmt.Sprintf("| **[%s](%s/%s)** ([yt](%s))<br>%s<br>%s · %s | %s |",
-			escapePipes(meta.Title), id, slug, url,
+			escapeIndexLink(meta.Title), id, slug, flattenIndexWhitespace(url),
 			escapePipes(channelOf(meta)),
 			formatDate(meta.UploadDate), formatDuration(meta),
 			cell)
@@ -231,18 +238,14 @@ func collectRows(root string) ([]indexRow, error) {
 	return rows, nil
 }
 
-// findSynopsis returns the synopsis path and its basename: the single *.md in
-// dir that is not a transcript, and is non-empty.
-//
-// Entries are considered in sorted order. The shell version used `find
-// -print -quit`, which took whatever the filesystem offered first; sorting
-// makes the choice deterministic when a directory somehow holds two.
-func findSynopsis(dir string) (path, slug string) {
+// findSynopsis prefers a contract synopsis. The index can fall back to the
+// first non-empty Markdown file for rows that predate the contract.
+func findSynopsis(dir string, allowLegacy bool) (path, slug string, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", ""
+		return "", "", err
 	}
-	names := make([]string, 0, len(entries))
+	var fallbackPath, fallbackSlug string
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
@@ -251,16 +254,31 @@ func findSynopsis(dir string) (path, slug string) {
 		if !strings.HasSuffix(name, ".md") || strings.HasPrefix(name, "transcript") {
 			continue
 		}
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
 		full := filepath.Join(dir, name)
-		if st, err := os.Stat(full); err == nil && st.Size() > 0 {
-			return full, name
+		st, err := os.Stat(full)
+		if err != nil {
+			return "", "", err
+		}
+		if !st.Mode().IsRegular() {
+			return "", "", fmt.Errorf("%s: synopsis is not a regular file", full)
+		}
+		if st.Size() == 0 {
+			continue
+		}
+		// A contract synopsis wins over a stray notes.md that sorts first.
+		// Legacy rows that predate the contract stay eligible as the fallback.
+		accepted, err := synopsisFileAccepted(full)
+		if err != nil {
+			return "", "", err
+		}
+		if accepted {
+			return full, name, nil
+		}
+		if allowLegacy && fallbackPath == "" {
+			fallbackPath, fallbackSlug = full, name
 		}
 	}
-	return "", ""
+	return fallbackPath, fallbackSlug, nil
 }
 
 func readMeta(path, id string) videoMeta {
@@ -376,9 +394,24 @@ func formatDate(d string) string {
 	return d[0:4] + "-" + d[4:6] + "-" + d[6:8]
 }
 
+// flattenIndexWhitespace keeps a cell on one table row.
+func flattenIndexWhitespace(s string) string {
+	return strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ").Replace(s)
+}
+
 // escapePipes keeps a cell from breaking the markdown table.
 func escapePipes(s string) string {
-	return strings.ReplaceAll(s, "|", `\|`)
+	return strings.ReplaceAll(flattenIndexWhitespace(s), "|", `\|`)
+}
+
+var indexLinkEscapes = strings.NewReplacer(
+	`\`, `\\`, "[", `\[`, "]", `\]`, "|", `\|`,
+	"`", "\\`", "<", "&lt;", ">", "&gt;", "&", "&amp;",
+)
+
+// escapeIndexLink keeps the title literal inside the synopsis link.
+func escapeIndexLink(s string) string {
+	return indexLinkEscapes.Replace(flattenIndexWhitespace(s))
 }
 
 // formatIndexCaveat renders a Caveat remainder under the TL;DR. New
@@ -400,45 +433,49 @@ func formatIndexCaveat(caveat string) string {
 // else the first non-empty line of the Synopsis section trimmed to one
 // sentence (legacy entries predate the TL;DR convention). It also returns the
 // first **Caveat**: line, or "" when the synopsis has none.
-func extractTLDR(path string) (tldr, caveat string) {
+func extractTLDR(path string) (tldr, caveat string, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", ""
+		return "", "", err
 	}
 	defer f.Close()
 
 	var fallback string
 	inSynopsis := false
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if tldr == "" && tldrRe.MatchString(line) {
-			// The first TL;DR wins outright over any fallback.
-			tldr = tldrRe.ReplaceAllString(line, "")
-			continue
+	// bufio.Scanner stops at 4MiB and that error used to be ignored, so a
+	// later TL;DR became a blank index cell. ReadString has no token cap.
+	reader := bufio.NewReader(f)
+	for {
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return "", "", readErr
 		}
-		if caveat == "" && caveatRe.MatchString(line) {
-			caveat = caveatRe.ReplaceAllString(line, "")
-			continue
+		if len(line) > 0 {
+			line = strings.TrimRight(line, "\r\n")
+			if tldr == "" && tldrRe.MatchString(line) {
+				// The first TL;DR wins outright over any fallback.
+				tldr = tldrRe.ReplaceAllString(line, "")
+			} else if caveat == "" && caveatRe.MatchString(line) {
+				caveat = caveatRe.ReplaceAllString(line, "")
+			} else if tldr != "" && caveat != "" {
+				return tldr, caveat, nil
+			} else if fallback == "" {
+				switch {
+				case strings.HasPrefix(line, "## Synopsis"):
+					inSynopsis = true
+				case inSynopsis && strings.HasPrefix(line, "## "):
+					inSynopsis = false
+				case inSynopsis && strings.TrimSpace(line) != "":
+					fallback = sentenceEnd.ReplaceAllString(line, "$1")
+				}
+			}
 		}
-		if tldr != "" && caveat != "" {
-			return tldr, caveat
-		}
-		if fallback != "" {
-			continue // keep scanning for TL;DR/Caveat; the fallback is settled
-		}
-		switch {
-		case strings.HasPrefix(line, "## Synopsis"):
-			inSynopsis = true
-		case inSynopsis && strings.HasPrefix(line, "## "):
-			inSynopsis = false
-		case inSynopsis && strings.TrimSpace(line) != "":
-			fallback = sentenceEnd.ReplaceAllString(line, "$1")
+		if errors.Is(readErr, io.EOF) {
+			break
 		}
 	}
 	if tldr == "" {
 		tldr = fallback
 	}
-	return tldr, caveat
+	return tldr, caveat, nil
 }

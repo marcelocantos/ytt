@@ -108,7 +108,7 @@ func cmdSynopsis(args []string, stdout, stderr io.Writer) int {
 	}
 
 	path := filepath.Join(*dir, slug)
-	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+	if err := writeIngestFile(path, []byte(body)); err != nil {
 		fmt.Fprintf(stderr, "ytt: synopsis: writing %s: %v\n", path, err)
 		return 1
 	}
@@ -184,7 +184,7 @@ func resolveSynopsisPick(ctx context.Context, flagVal string) (claudia.ModelPick
 		pick, err = resolveSynopsis(ctx, pred)
 	}
 	if err != nil {
-		if strings.Contains(err.Error(), "no catalog model matches") {
+		if providerAtCapacity(err) || strings.Contains(err.Error(), "no catalog model matches") {
 			return claudia.ModelPick{}, &capacityError{Provider: "all", Msg: err.Error()}
 		}
 		return claudia.ModelPick{}, err
@@ -255,7 +255,7 @@ func generateSynopsis(ctx context.Context, pick claudia.ModelPick, prompt, workD
 		if errors.As(runErr, &cap) {
 			return "", "", "", cap
 		}
-		if isCapacityText(runErr.Error()) {
+		if providerAtCapacity(runErr) {
 			return "", "", "", &capacityError{Provider: p, Msg: runErr.Error()}
 		}
 		return "", "", "", runErr
@@ -281,27 +281,29 @@ func formatSynopsisPick(pick claudia.ModelPick) string {
 	return used
 }
 
+func providerAtCapacity(err error) bool {
+	var failure interface{ ProviderCause() string }
+	if !errors.As(err, &failure) {
+		return false
+	}
+	return isCapacityCause(failure.ProviderCause())
+}
+
+func isCapacityCause(cause string) bool {
+	return cause == string(claudia.CauseRateLimit) || cause == string(claudia.CauseSpendWall)
+}
+
+// Some provider error events carry prose without a structured cause.
+// Recognize their leading status or refusal, without scanning quoted input.
+var synopsisCapacityMessage = regexp.MustCompile(
+	`(?i)^(?:(?:api error:\s*(?:http )?|http (?:error )?|status(?: code)?[=: ]+)429(?:$|[ :])` +
+		`|429 (?:rate[ _]limit|too many requests)\b` +
+		`|(?:you(?:'|’)ve hit (?:your )?)?(?:(?:monthly )?spend(?:ing)? limit|usage limit|rate[ _]limit|quota exceeded|too many requests|resource exhausted)\b)`,
+)
+
 func isCapacityText(s string) bool {
-	lower := strings.ToLower(s)
-	needles := []string{
-		"monthly spend limit",
-		"usage limit",
-		"spend limit",
-		"spending limit",
-		"claude.ai/settings/usage",
-		"rate limit",
-		"rate_limit",
-		"quota exceeded",
-		"too many requests",
-		"resource exhausted",
-		"429",
-	}
-	for _, n := range needles {
-		if strings.Contains(lower, n) {
-			return true
-		}
-	}
-	return false
+	s, _ = strings.CutPrefix(strings.TrimSpace(s), "provider refused the turn: ")
+	return synopsisCapacityMessage.MatchString(s)
 }
 
 func parseSynopsisReply(raw string) (slug, body string, err error) {
@@ -356,6 +358,16 @@ func parseSynopsisReply(raw string) (slug, body string, err error) {
 	return "", "", errors.New("reply missing synopsis title and source")
 }
 
+func synopsisFileAccepted(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	return validateSynopsisBody(lines) == nil, nil
+}
+
 func validateSynopsisBody(lines []string) error {
 	var content []string
 	inFence := false
@@ -369,6 +381,9 @@ func validateSynopsisBody(lines []string) error {
 	}
 	if inFence || len(content) < 4 {
 		return errors.New("incomplete synopsis body")
+	}
+	if !strings.HasPrefix(content[0], "# ") {
+		return errors.New("reply missing a title heading")
 	}
 	source, _ := strings.CutPrefix(content[1], "Source: ")
 	u, err := url.Parse(source)
@@ -510,19 +525,43 @@ func runClaudiaProvider(ctx context.Context, provider, model, prompt, workDir st
 		SandboxMode: "read-only", ApprovalPolicy: "never", MCPExclusive: true,
 	})
 	if err != nil {
-		if isCapacityText(err.Error()) {
-			return "", &capacityError{Provider: provider, Msg: err.Error()}
-		}
 		return "", fmt.Errorf("%w: %w", errSynopsisBackend, err)
 	}
 	defer agent.Stop()
-	if err := agent.Send(prompt); err != nil {
+	return runSynopsisTurn(ctx, agent, provider, func() error { return agent.Send(prompt) })
+}
+
+func runSynopsisTurn(ctx context.Context, agent *claudia.Agent, provider string, send func() error) (string, error) {
+	// WaitForResponse on Claudia v0.76 returns an error event's text alone.
+	// Subscribe before Send so an immediate failure still carries its cause.
+	failures := make(chan claudia.Event, 1)
+	sub := agent.SubscribeEvents(func(ev claudia.Event) {
+		if ev.IsError {
+			select {
+			case failures <- ev:
+			default:
+			}
+		}
+	})
+	defer agent.UnsubscribeEvents(sub)
+	if err := send(); err != nil {
 		return "", fmt.Errorf("%w: %w", errSynopsisBackend, err)
 	}
 	result, err := agent.WaitForResponse(ctx)
 	if err != nil {
-		if isCapacityText(err.Error()) {
-			return "", &capacityError{Provider: provider, Msg: err.Error()}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, claudia.ErrAgentGone) || errors.Is(err, claudia.ErrTurnAbandoned) {
+			return "", err
+		}
+		// Subscribers run in unspecified order. The waiter may receive the
+		// error before our subscriber has delivered that same event.
+		select {
+		case ev := <-failures:
+			legacyStatus := ev.Reason == "" && ev.ProgressType != claudia.ProgressStuck && isCapacityText(ev.Text)
+			if isCapacityCause(ev.Reason) || legacyStatus {
+				return "", &capacityError{Provider: provider, Msg: err.Error()}
+			}
+		case <-ctx.Done():
 		}
 		return "", err
 	}

@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -208,6 +210,135 @@ func TestGenerateSynopsisDoesNotFallThrough(t *testing.T) {
 	}
 }
 
+func TestGenerateSynopsisTimeoutDigitsAreNotCapacity(t *testing.T) {
+	restore := runSynopsisProvider
+	t.Cleanup(func() { runSynopsisProvider = restore })
+	runSynopsisProvider = func(context.Context, string, string, string, string) (string, error) {
+		return "", errors.New("provider timed out after 4290ms")
+	}
+	_, _, _, err := generateSynopsis(context.Background(), testPick("grok", "grok-4"), "p", t.TempDir(), &bytes.Buffer{})
+	if err == nil {
+		t.Fatal("expected provider error")
+	}
+	var cap *capacityError
+	if errors.As(err, &cap) {
+		t.Fatalf("classified as capacity: %v", err)
+	}
+}
+
+func TestCapacityTextMatchesStatusNotDigits(t *testing.T) {
+	for _, msg := range []string{
+		"HTTP Error 429: Too Many Requests",
+		"status 429",
+		"status code: 429",
+		"provider refused the turn: usage limit reached",
+		"429 rate limit exceeded",
+		"rate limit exceeded",
+		"too many requests",
+		"monthly spend limit",
+	} {
+		if !isCapacityText(msg) {
+			t.Errorf("%q should be capacity", msg)
+		}
+	}
+	for _, msg := range []string{
+		"provider timed out after 4290ms",
+		"retry in 4290ms",
+		"exit status 1",
+		`could not read title "HTTP Error 429: Too Many Requests"`,
+		"https://example.test/video/status=429",
+		`could not open "monthly spend limit.md"`,
+	} {
+		if isCapacityText(msg) {
+			t.Errorf("%q should not be capacity", msg)
+		}
+	}
+}
+
+type synopsisProviderFailure struct {
+	cause claudia.ProviderCause
+	text  string
+}
+
+func (e synopsisProviderFailure) Error() string         { return e.text }
+func (e synopsisProviderFailure) ProviderCause() string { return string(e.cause) }
+
+func TestCmdSynopsisUsesProviderCause(t *testing.T) {
+	restoreRun, restoreResolve, restoreUsage := runSynopsisProvider, resolveSynopsis, loadSynopsisPlanUsage
+	t.Cleanup(func() {
+		runSynopsisProvider, resolveSynopsis, loadSynopsisPlanUsage = restoreRun, restoreResolve, restoreUsage
+	})
+	resolveSynopsis = func(context.Context, claudia.ModelPredicates) (claudia.ModelPick, error) {
+		return testPick("grok", "grok-4.6"), nil
+	}
+	loadSynopsisPlanUsage = func(context.Context) ([]claudia.PlanUsage, error) { return nil, nil }
+	dir := t.TempDir()
+	contract := filepath.Join(dir, "contract.md")
+	mustReview(t, os.WriteFile(contract, []byte("contract"), 0o644))
+	t.Setenv("YOUTUBE_SYNOPSIS_CONTRACT", contract)
+	for _, tc := range []struct {
+		name string
+		err  error
+		code int
+	}{
+		{"typed rate limit", synopsisProviderFailure{claudia.CauseRateLimit, "try again tomorrow"}, 255},
+		{"typed spend wall", synopsisProviderFailure{claudia.CauseSpendWall, "credits consumed"}, 255},
+		{"typed client error", synopsisProviderFailure{claudia.CauseClientBug, "HTTP Error 429: Too Many Requests"}, 1},
+		{"title in provider error", errors.New(`could not read title "HTTP Error 429: Too Many Requests"`), 1},
+		{"url in provider error", errors.New("could not open https://example.test/status=429/rate_limit"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runSynopsisProvider = func(context.Context, string, string, string, string) (string, error) {
+				return "", fmt.Errorf("provider refused: %w", tc.err)
+			}
+			var out, stderr bytes.Buffer
+			code := cmdSynopsis([]string{"--dir", dir, "--title", "HTTP Error 429", "--url", "https://example.test/status=429"}, &out, &stderr)
+			if code != tc.code || !strings.Contains(stderr.String(), tc.err.Error()) {
+				t.Fatalf("exit %d, want %d; stderr=%s", code, tc.code, stderr.String())
+			}
+		})
+	}
+}
+
+func TestSynopsisTurnUsesClaudiaErrorEvent(t *testing.T) {
+	t.Setenv("CLAUDIA_PLAN_CACHE", t.TempDir())
+	for _, tc := range []struct {
+		name, reason, message string
+		capacity              bool
+	}{
+		{"rate limit", string(claudia.CauseRateLimit), "try again later", true},
+		{"legacy HTTP status", "", "HTTP Error 429: Too Many Requests", true},
+		{"client error with status text", string(claudia.CauseClientBug), "HTTP Error 429: Too Many Requests", false},
+		{"title in error", "", `could not read title "HTTP Error 429: Too Many Requests"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			var agent claudia.Agent
+			published := make(chan struct{})
+			_, err := runSynopsisTurn(ctx, &agent, "grok", func() error {
+				go func() {
+					defer close(published)
+					// Wait for both the classifier and Claudia's response
+					// waiter to subscribe before delivering the broker event.
+					for agent.EventSubscriberCount() < 2 && ctx.Err() == nil {
+						runtime.Gosched()
+					}
+					if ctx.Err() == nil {
+						agent.PublishEvent(claudia.Event{Type: "assistant", IsError: true, Reason: tc.reason, Text: tc.message})
+					}
+				}()
+				return nil
+			})
+			<-published
+			var capacity *capacityError
+			if err == nil || !strings.Contains(err.Error(), tc.message) || errors.As(err, &capacity) != tc.capacity {
+				t.Fatalf("turn error = %v, want capacity = %v with original message", err, tc.capacity)
+			}
+		})
+	}
+}
+
 func TestGenerateSynopsisNonCapacityFailureIsNotCapacityError(t *testing.T) {
 	restore := runSynopsisProvider
 	t.Cleanup(func() { runSynopsisProvider = restore })
@@ -246,6 +377,11 @@ func TestCmdSynopsisWritesFile(t *testing.T) {
 		return testPick("grok", "grok-4.5"), nil
 	}
 
+	target := filepath.Join(dir, "from-test.md")
+	previous := filepath.Join(dir, "previous")
+	mustReview(t, os.WriteFile(previous, []byte("previous contents\n"), 0o644))
+	mustReview(t, os.Link(previous, target))
+
 	var out, errb bytes.Buffer
 	code := cmdSynopsis([]string{
 		"--dir", dir,
@@ -263,8 +399,28 @@ func TestCmdSynopsisWritesFile(t *testing.T) {
 	if !strings.Contains(string(got), "**TL;DR**: written by test.") {
 		t.Fatalf("wrote %q", got)
 	}
+	if got := mustRead(previous); got != "previous contents" {
+		t.Fatalf("synopsis overwrote the old inode: %q", got)
+	}
 	if strings.TrimSpace(out.String()) != "from-test.md" {
 		t.Fatalf("stdout = %q", out.String())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".ytt-") {
+			t.Fatalf("synopsis write left %s", e.Name())
+		}
+	}
+}
+
+func TestExistingSynopsisRequiresTitleHeading(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "topic.md")
+	mustReview(t, os.WriteFile(path, []byte(strings.TrimPrefix(synopsisBodyForTest("Title", "A summary."), "# ")), 0o644))
+	if got, err := synopsisFileAccepted(path); err != nil || got {
+		t.Fatalf("accepted synopsis without a title heading: %v, %v", got, err)
 	}
 }
 

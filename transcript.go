@@ -79,15 +79,15 @@ type FetchArgs struct {
 	YtDlpBin string
 }
 
-// json3Doc is yt-dlp's json3 subtitle format.
-type json3Doc struct {
-	Events []struct {
-		TStartMs    *int `json:"tStartMs"`
-		DDurationMs *int `json:"dDurationMs"`
-		Segs        []struct {
-			Utf8 string `json:"utf8"`
-		} `json:"segs"`
-	} `json:"events"`
+// json3Event is one yt-dlp json3 cue. Times are floats because a track
+// can mix integer milliseconds with fractional ones; a single event that
+// still does not decode is skipped rather than failing the whole track.
+type json3Event struct {
+	TStartMs    *float64 `json:"tStartMs"`
+	DDurationMs *float64 `json:"dDurationMs"`
+	Segs        []struct {
+		Utf8 string `json:"utf8"`
+	} `json:"segs"`
 }
 
 // ytDlpMeta is the subset of yt-dlp's --print-json output we need.
@@ -178,13 +178,19 @@ func Fetch(ctx context.Context, args *FetchArgs) (*Transcript, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading subtitle file: %w", err)
 	}
-	var doc json3Doc
-	if err := json.Unmarshal(data, &doc); err != nil {
+	var envelope struct {
+		Events []json.RawMessage `json:"events"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
 		return nil, fmt.Errorf("parsing json3 subtitles: %w", err)
 	}
 
-	snippets := make([]Snippet, 0, len(doc.Events))
-	for _, ev := range doc.Events {
+	snippets := make([]Snippet, 0, len(envelope.Events))
+	for _, raw := range envelope.Events {
+		var ev json3Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			continue
+		}
 		// Events without segs are layout//timing markers, not text.
 		if len(ev.Segs) == 0 || ev.TStartMs == nil {
 			continue
@@ -197,16 +203,16 @@ func Fetch(ctx context.Context, args *FetchArgs) (*Transcript, error) {
 		if strings.TrimSpace(text) == "" {
 			continue
 		}
-		dur := 0
+		dur := 0.0
 		if ev.DDurationMs != nil {
 			dur = *ev.DDurationMs
 		}
 		snippets = append(snippets, Snippet{
 			Text: text,
-			// json3 carries integer milliseconds; the Python surface exposes
+			// json3 carries milliseconds; the Python surface exposes
 			// seconds as floats, so convert rather than round.
-			Start:    float64(*ev.TStartMs) / 1000,
-			Duration: float64(dur) / 1000,
+			Start:    *ev.TStartMs / 1000,
+			Duration: dur / 1000,
 		})
 	}
 	if len(snippets) == 0 {

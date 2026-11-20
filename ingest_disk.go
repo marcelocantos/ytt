@@ -144,11 +144,15 @@ func staleIngestIssue(stamp, channels string, days int, now time.Time) string {
 	}
 	data, err := os.ReadFile(stamp)
 	if err != nil {
-		data = []byte("0")
+		if errors.Is(err, os.ErrNotExist) {
+			data = []byte("0")
+		} else {
+			return fmt.Sprintf("liveness stamp %s cannot be read (%v); the pipeline cannot show it ingested recently", stamp, err)
+		}
 	}
-	last, err := strconv.ParseInt(strings.TrimRight(string(data), "\n"), 10, 64)
+	last, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
 	if err != nil || last < 0 {
-		return ""
+		return fmt.Sprintf("liveness stamp %s is not a non-negative integer; the pipeline cannot show it ingested recently", stamp)
 	}
 	const secondsPerDay = int64(24 * time.Hour / time.Second)
 	age := (now.Unix() - last) / secondsPerDay

@@ -252,7 +252,10 @@ func (w *ingestWorker) analyze() int {
 		w.log("analyze skipped: download incomplete")
 		return 1
 	}
-	if _, existing := findSynopsis(w.dir); existing != "" {
+	if _, existing, err := findSynopsis(w.dir, false); err != nil {
+		w.log("could not read synopsis: %v", err)
+		return 1
+	} else if existing != "" {
 		if err := appendIngestID(ledger, w.id); err != nil {
 			w.log("could not record analysis: %v", err)
 			return 1
@@ -280,7 +283,10 @@ func (w *ingestWorker) analyze() int {
 		w.log("synopsis failed; download kept for retry")
 		return 1
 	}
-	if synopsis, _ := findSynopsis(w.dir); synopsis == "" {
+	if _, existing, err := findSynopsis(w.dir, false); err != nil {
+		w.log("could not read synopsis: %v", err)
+		return 1
+	} else if existing == "" {
 		w.log("synopsis file missing or empty; download kept for retry")
 		return 1
 	}

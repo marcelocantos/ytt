@@ -55,6 +55,39 @@ func TestFetchJSON3FixtureHumanAndASR(t *testing.T) {
 	}
 }
 
+func TestFetchJSON3KeepsCuesAroundAFractionalTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	fixture := filepath.Join(dir, "captions.json3")
+	doc := `{"events":[{"tStartMs":0,"dDurationMs":1000,"segs":[{"utf8":"kept"}]},{"tStartMs":1500.5,"dDurationMs":1000,"segs":[{"utf8":"fraction"}]}]}`
+	if err := os.WriteFile(fixture, []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Fetch(context.Background(), &FetchArgs{
+		VideoID:  "vidjson3flt",
+		Langs:    []string{"en"},
+		YtDlpBin: writeFakeYtDlp(t, fixture, humanJSON3Meta),
+	})
+	if err != nil || len(got.Snippets) == 0 || got.Snippets[0].Text != "kept" {
+		t.Fatalf("dropped the integer cue: %v %+v", err, got)
+	}
+	if len(got.Snippets) != 2 || got.Snippets[1].Text != "fraction" {
+		t.Fatalf("fractional cue = %+v", got.Snippets)
+	}
+
+	bad := `{"events":[{"tStartMs":0,"dDurationMs":1000,"segs":[{"utf8":"kept"}]},{"tStartMs":"nope","dDurationMs":1000,"segs":[{"utf8":"dropped"}]}]}`
+	if err := os.WriteFile(fixture, []byte(bad), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = Fetch(context.Background(), &FetchArgs{
+		VideoID:  "vidjson3flt",
+		Langs:    []string{"en"},
+		YtDlpBin: writeFakeYtDlp(t, fixture, humanJSON3Meta),
+	})
+	if err != nil || len(got.Snippets) != 1 || got.Snippets[0].Text != "kept" {
+		t.Fatalf("bad event dropped the rest: %v %+v", err, got)
+	}
+}
+
 func assertJSON3Cues(t *testing.T, got *Transcript) {
 	t.Helper()
 	if got.VideoID != "vidjson3" || got.LanguageCode != "en" {
