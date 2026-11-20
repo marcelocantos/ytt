@@ -36,8 +36,8 @@
     had the Slack tools in 1 of 6 runs).
   - Paths are absolute and machine-specific (this is a personal scheduler);
     adjust the home path if installing elsewhere.
-  - This is a stopgap until ytt ingest migrates onto crosshair (ytt T7),
-    which is blocked on crosshair honoring scheduled triggers (crosshair T2).
+  - This plist is the ingest scheduler. The planned move onto crosshair
+    (ytt T7) is set aside: crosshair was retired on 2026-11-20.
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
