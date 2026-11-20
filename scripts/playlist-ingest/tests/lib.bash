@@ -1,8 +1,8 @@
 # Shared setup for playlist-ingest bats tests.
 #
 # Each test gets its own isolated ROOT under $BATS_TEST_TMPDIR and a
-# PATH that prepends $TESTS_DIR/mocks so yt-dlp / ytt / claude /
-# build-index.sh are all stubbed.
+# PATH that prepends $TESTS_DIR/mocks so yt-dlp, ytt, blurter, and curl
+# are stubbed.
 
 setup() {
     SCRIPT_DIR="$(cd "$(dirname "${BATS_TEST_FILENAME}")/.." && pwd)"
@@ -110,14 +110,14 @@ set_cursor() {
     printf '%s\n' "$2" > "$ROOT/.channels/$1"
 }
 
-# Run ingest.sh capturing stdout+stderr.
+# Run the public CLI capturing stdout and stderr.
 run_ingest() {
-    run "$SCRIPT_DIR/ingest.sh" "$@"
+    run "$YTT_GO_BIN" ingest "$@"
 }
 
-# Run ingest-one.sh for a single video ID.
+# Run the worker directly for a single video ID.
 run_ingest_one() {
-    run "$SCRIPT_DIR/ingest-one.sh" "$@"
+    run "$YTT_GO_BIN" ingest-worker "$@"
 }
 
 # Everything ytt reported to blurter this test (empty when nothing was reported).

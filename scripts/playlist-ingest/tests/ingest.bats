@@ -47,6 +47,54 @@ load lib
     ! grep -Fxq -- "VID102-----" "$ROOT/.processed"
 }
 
+@test "dry-run interleaves sources by rank after orphan recovery" {
+    mkdir -p "$ROOT/ORPHAN-----"
+    set_playlist PLAY1------ PLAY2------
+    export YOUTUBE_INGEST_QUEUE="$BATS_TEST_TMPDIR/backfill.ids"
+    printf '%s\n' 'PLAY1------ # duplicate' QUEUE1----- QUEUE2----- > "$YOUTUBE_INGEST_QUEUE"
+    channels_with @beta @alpha
+    set_channel alpha ALPHA1----- ALPHA2----- OLD1-------
+    set_channel beta BETA1------ BETA2------ OLD2-------
+    set_cursor alpha OLD1-------
+    set_cursor beta OLD2-------
+    mark_processed OLD1------- OLD2-------
+
+    run_ingest --dry-run
+    [ "$status" -eq 0 ]
+    queue="$(awk '/^# download$/ { list=1; next } /^(#|\[)/ { list=0 } list { print }' <<<"$output")"
+    expected="$(printf '%s\n' ORPHAN----- PLAY1------ ALPHA1----- BETA1------ PLAY2------ QUEUE1----- ALPHA2----- BETA2------ QUEUE2-----)"
+    [ "$queue" = "$expected" ]
+    [ -d "$ROOT/ORPHAN-----" ]
+    [ ! -e "$ROOT/PLAY1------" ]
+}
+
+@test "installed ytt ingest enters Bash only for help" {
+    prefix="$BATS_TEST_TMPDIR/prefix"
+    scripts="$prefix/libexec/scripts/playlist-ingest"
+    mkdir -p "$prefix/bin" "$scripts"
+    cp "$YTT_GO_BIN" "$prefix/bin/ytt"
+    cat > "$scripts/ingest.sh" <<'SCRIPT'
+#!/bin/bash
+if [[ "$1" == --help ]]; then
+    printf 'help from bundled Bash\n'
+    exit 0
+fi
+printf 'workflow entered Bash\n' >&2
+exit 42
+SCRIPT
+    chmod +x "$scripts/ingest.sh"
+    set_playlist GOARCH-----
+
+    run "$prefix/bin/ytt" ingest
+    [ "$status" -eq 0 ]
+    grep -Fxq GOARCH----- "$ROOT/.processed"
+    [ -s "$ROOT/GOARCH-----/mock-synopsis-GOARCH-----.md" ]
+
+    run "$prefix/bin/ytt" ingest --help
+    [ "$status" -eq 0 ]
+    [ "$output" = 'help from bundled Bash' ]
+}
+
 @test "stale cursor (not in .processed): walk proceeds past it; videos recovered" {
     channels_with "@stalechan"
     set_channel stalechan VIDA------- VIDB------- VIDC------- VIDD-------
@@ -149,6 +197,41 @@ load lib
 
     [ "$status" -eq 1 ]
     [[ "$output" == *"run watchdog: analyze fan-out exceeded 1s"* ]]
+}
+
+@test "missing coreutils timeout aborts before discovery and worker dispatch" {
+    no_timeout="$BATS_TEST_TMPDIR/no-timeout"
+    mkdir "$no_timeout"
+    for tool in awk bash basename cat comm cut date dirname find grep head jq mkdir mktemp mv rm sed sleep sort tail tee touch tr uniq wc xargs yq; do
+        ln -s "$(command -v "$tool")" "$no_timeout/$tool"
+    done
+    set_playlist "VID200-----"
+    PATH="$no_timeout:$MOCKS_DIR" run_ingest --download
+    [[ "$status" -eq 1 && "$output" == *"install GNU coreutils (timeout or gtimeout)"* ]] || {
+        printf 'status=%s\n%s\n' "$status" "$output"
+        return 1
+    }
+    [ ! -e "$ROOT/VID200-----" ]
+
+    PATH="$no_timeout:$MOCKS_DIR" run_ingest_one --download VID200-----
+    [[ "$status" -eq 1 && "$output" == *"install GNU coreutils (timeout or gtimeout)"* ]]
+    [ ! -e "$ROOT/VID200-----" ]
+}
+
+@test "runner, standalone worker, and index use the same default ingest root" {
+    export HOME="$BATS_TEST_TMPDIR/home"
+    unset YOUTUBE_INGEST_ROOT
+    root="$HOME/think/knowledge/youtube"
+
+    run_ingest_one --download VID200-----
+    [ "$status" -eq 0 ]
+    [ -s "$root/VID200-----/.transcript/transcript.json" ]
+    run_ingest --analyze
+    [ "$status" -eq 0 ]
+    grep -Fxq 'VID200-----' "$root/.processed"
+    run "$YTT_GO_BIN" build-index
+    [ "$status" -eq 0 ]
+    [ -s "$root/youtube-knowledge-base.md" ]
 }
 
 @test "build-index runs after a successful pass" {

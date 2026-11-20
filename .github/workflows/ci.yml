@@ -73,11 +73,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
-      # coreutils supplies gtimeout. Without it, with_timeout() in the scripts
-      # silently degrades to running with NO timeout, so the run watchdog never
-      # fires — the test for it fails, which is the correct outcome: a macOS box
-      # lacking coreutils genuinely has no watchdog. The formula declares
-      # coreutils for the same reason.
+      # coreutils supplies gtimeout for the per-call caps and run watchdog.
       - uses: actions/setup-go@v6
         with:
           go-version: "1.26"

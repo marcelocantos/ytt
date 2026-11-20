@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -304,54 +305,107 @@ func isCapacityText(s string) bool {
 }
 
 func parseSynopsisReply(raw string) (slug, body string, err error) {
-	raw = strings.TrimSpace(raw)
-	raw = strings.TrimPrefix(raw, "```markdown")
-	raw = strings.TrimPrefix(raw, "```md")
-	raw = strings.TrimPrefix(raw, "```")
-	raw = strings.TrimSuffix(raw, "```")
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", "", errors.New("empty reply")
-	}
-
-	// Agentic replies often open with narration ("Now I have the full
-	// transcript. Writing the synopsis.") before the slug line. Skip any
-	// leading lines until the first slug or heading; the TL;DR check below
-	// still rejects a reply that never gets to a synopsis.
-	lines := strings.Split(raw, "\n")
-	found := false
+	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(raw, "\r\n", "\n")), "\n")
+	// Anchor on the title and source together. Leading progress often
+	// contains short lines that are indistinguishable from bare slugs.
 	for i, line := range lines {
-		first := strings.Trim(strings.TrimSpace(line), "`")
-		switch {
-		case slugRe.MatchString(first) && !strings.HasPrefix(first, "transcript"):
-			slug = slugify(strings.TrimSuffix(first, ".md")) + ".md"
-			body = strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
-		case strings.HasPrefix(first, "# "):
-			slug = slugify(strings.TrimPrefix(first, "# ")) + ".md"
-			body = strings.TrimSpace(strings.Join(lines[i:], "\n"))
-		default:
+		title, heading := strings.CutPrefix(strings.TrimSpace(line), "# ")
+		if !heading || title == "" {
 			continue
 		}
-		found = true
-		break
+		j := i + 1
+		for j < len(lines) && strings.TrimSpace(lines[j]) == "" {
+			j++
+		}
+		if j == len(lines) || !strings.HasPrefix(strings.TrimSpace(lines[j]), "Source: ") {
+			continue
+		}
+		name := title
+		prefix := i - 1
+		for prefix >= 0 && strings.TrimSpace(lines[prefix]) == "" {
+			prefix--
+		}
+		if prefix >= 0 {
+			candidate := strings.Trim(strings.TrimSpace(lines[prefix]), "`")
+			if strings.HasSuffix(candidate, ".md") || (strings.Contains(candidate, "-") && slugRe.MatchString(candidate)) {
+				if !slugRe.MatchString(candidate) {
+					return "", "", fmt.Errorf("bad slug %q", candidate)
+				}
+				name = strings.TrimSuffix(candidate, ".md")
+				prefix--
+			}
+		}
+		slug = slugify(name)
+		if !strings.Contains(slug, "-") || strings.HasPrefix(slug, "transcript") {
+			return "", "", fmt.Errorf("bad slug %q", slug)
+		}
+		end := len(lines)
+		for prefix >= 0 && strings.TrimSpace(lines[prefix]) == "" {
+			prefix--
+		}
+		if prefix >= 0 && strings.HasPrefix(strings.TrimSpace(lines[prefix]), "```") &&
+			strings.TrimSpace(lines[end-1]) == "```" {
+			end--
+		}
+		bodyLines := lines[i:end]
+		if err := validateSynopsisBody(bodyLines); err != nil {
+			return "", "", err
+		}
+		return slug + ".md", strings.TrimSpace(strings.Join(bodyLines, "\n")) + "\n", nil
 	}
-	if !found {
-		first, _, _ := strings.Cut(raw, "\n")
-		return "", "", fmt.Errorf("no slug or heading line; first line: %q", strings.TrimSpace(first))
+	return "", "", errors.New("reply missing synopsis title and source")
+}
+
+func validateSynopsisBody(lines []string) error {
+	var content []string
+	inFence := false
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+		} else if !inFence && trimmed != "" {
+			content = append(content, trimmed)
+		}
 	}
-	if !strings.Contains(body, "**TL;DR**:") {
-		return "", "", errors.New("reply missing **TL;DR**: line")
+	if inFence || len(content) < 4 {
+		return errors.New("incomplete synopsis body")
 	}
-	if !strings.HasSuffix(slug, ".md") || strings.HasPrefix(slug, "transcript") {
-		return "", "", fmt.Errorf("bad slug %q", slug)
+	source, _ := strings.CutPrefix(content[1], "Source: ")
+	u, err := url.Parse(source)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return errors.New("reply missing a source URL")
 	}
-	if body == "" {
-		return "", "", errors.New("empty synopsis body")
+	tldr, ok := strings.CutPrefix(content[2], "**TL;DR**: ")
+	if !ok || strings.TrimSpace(tldr) == "" {
+		return errors.New("reply missing **TL;DR**: line")
 	}
-	if !strings.HasSuffix(body, "\n") {
-		body += "\n"
+	summary := 3
+	if strings.HasPrefix(content[summary], "**Caveat**: ") {
+		summary++
 	}
-	return slug, body, nil
+	if summary >= len(content) || content[summary] != "## Synopsis" {
+		return errors.New("reply missing ## Synopsis section")
+	}
+	takeaways := -1
+	for i, line := range content[summary+1:] {
+		switch {
+		case strings.HasPrefix(line, "# ") || line == "## Synopsis":
+			return errors.New("reply contains multiple synopses")
+		case line == "## Key Takeaways":
+			if takeaways != -1 {
+				return errors.New("reply contains multiple takeaway sections")
+			}
+			takeaways = summary + 1 + i
+		}
+	}
+	if takeaways <= summary+1 || takeaways == len(content)-1 {
+		return errors.New("reply missing synopsis text or key takeaways")
+	}
+	first := content[takeaways+1]
+	if !strings.HasPrefix(first, "- ") && !strings.HasPrefix(first, "* ") && !strings.HasPrefix(first, "+ ") {
+		return errors.New("reply missing a key takeaway bullet")
+	}
+	return nil
 }
 
 func slugify(title string) string {
@@ -360,7 +414,7 @@ func slugify(title string) string {
 	inWord := false
 	for _, r := range strings.ToLower(title) {
 		switch {
-		case unicode.IsLetter(r) && r < 128 || unicode.IsDigit(r):
+		case r < 128 && (unicode.IsLetter(r) || unicode.IsDigit(r)):
 			if !inWord {
 				if words >= 6 {
 					return b.String()
@@ -424,6 +478,10 @@ func bundledPath(rel ...string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("locating the ytt binary: %w", err)
 	}
+	return bundledPathFrom(exe, rel...)
+}
+
+func bundledPathFrom(exe string, rel ...string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 		exe = resolved
 	}

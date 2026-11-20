@@ -67,14 +67,10 @@ func cmdBuildIndex(args []string, stdout, stderr io.Writer) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	root := os.Getenv("YOUTUBE_INGEST_ROOT")
-	if root == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			fmt.Fprintf(stderr, "ytt: locating home directory: %v\n", err)
-			return 1
-		}
-		root = filepath.Join(home, "think", "knowledge", "youtube")
+	root, err := ingestRoot()
+	if err != nil {
+		fmt.Fprintf(stderr, "ytt: %v\n", err)
+		return 1
 	}
 	index := filepath.Join(root, "youtube-knowledge-base.md")
 

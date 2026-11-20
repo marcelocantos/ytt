@@ -15,8 +15,8 @@ get those right.
 
 Snapshot of this tree (`main.version` is 0.15.0; this is the `v0.15.0`
 release). ytt is a Go CLI
-(`github.com/marcelocantos/ytt`). `ytt ingest` execs the bundled bash
-workflow under `scripts/playlist-ingest/`. There is no Python package,
+(`github.com/marcelocantos/ytt`). `ytt ingest` supervises the Go
+runner and its workers. There is no Python package,
 pipx install path, or `claude -p` synopsis step.
 
 ### CLI — `ytt` (transcript)
@@ -58,12 +58,9 @@ Output contract (stable):
 | `ytt ingest --analyze` | Needs review |
 | `ytt ingest --dry-run` | Needs review |
 
-Behaviour: passes through to the bundled
-`scripts/playlist-ingest/ingest.sh`, with all remaining args forwarded
-verbatim. Default (neither `--download` nor `--analyze`) is two
-fan-outs: paced download, then unthrottled analyze. Subcommand surface
-is fluid until the underlying scripts settle (see **Playlist-ingest
-workflow** below).
+By default, the runner dispatches paced downloads followed by
+unthrottled analysis. The stage flags select an individual fan-out.
+`ytt ingest --help` prints usage from the bundled help script.
 
 ### CLI — `ytt build-index` / `ytt synopsis`
 

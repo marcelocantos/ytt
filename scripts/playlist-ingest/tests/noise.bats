@@ -68,6 +68,39 @@ load lib
     [ -z "$(reported)" ]
 }
 
+@test "a prolonged 429 stall reports once and the first download recovers it once" {
+    set_playlist VID901----- VID902-----
+    export YOUTUBE_INGEST_CONCURRENCY=1
+    export MOCK_YTT_RATE_LIMIT=VID901-----,VID902-----
+    run_ingest --download
+    [ "$status" -eq 0 ]
+    [ -z "$(reported)" ]
+
+    backoff="$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+    # Keep the real state format and advance the incident without waiting days.
+    jq '.since = (now - 3 * 86400 | todate) | .until = (now - 1 | todate)' "$backoff" > "$backoff.next"
+    mv "$backoff.next" "$backoff"
+    run_ingest --download
+    [ "$status" -eq 0 ]
+    run_ingest --download
+    [ "$status" -eq 0 ]
+    run grep -c '^send problem .* ytt-ingest-download-stall$' "$BLURTER_LOG"
+    [ "$status" -eq 0 ]
+    [ "$output" = 1 ]
+
+    unset MOCK_YTT_RATE_LIMIT
+    jq '.until = (now - 1 | todate)' "$backoff" > "$backoff.next"
+    mv "$backoff.next" "$backoff"
+    run_ingest --download
+    [ "$status" -eq 0 ]
+    [ -s "$ROOT/VID901-----/.transcript/transcript.json" ]
+    run_ingest --download
+    [ "$status" -eq 0 ]
+    run grep -c '^send ok .* ytt-ingest-download-stall$' "$BLURTER_LOG"
+    [ "$status" -eq 0 ]
+    [ "$output" = 1 ]
+}
+
 @test "problem and recovery reports use the same stage key" {
     export MOCK_SYNOPSIS_PREFLIGHT_FAIL=1
     run_ingest --analyze

@@ -1,8 +1,8 @@
 # ytt
 
 Go CLI that fetches YouTube transcripts via yt-dlp and drives a bulk
-ingest pipeline. `ytt ingest` execs bundled bash under
-`scripts/playlist-ingest/`; `ytt synopsis` talks to the host Claudia broker
+ingest pipeline. `ytt ingest` supervises a Go runner and worker processes.
+`ytt synopsis` talks to the host Claudia broker
 (Claudia Resolve still picks one model); `ytt build-index` rewrites the knowledge-base
 table. There is no Python package and no `claude -p` path. Scheduled
 analyze requires `claudia broker status`.
@@ -15,7 +15,8 @@ embedded as `ytt --help-agent`). Synopsis file format:
 ## Layout
 
 - `main.go`, `transcript.go`, `index.go`, `synopsis.go` — `package main`
-- `scripts/playlist-ingest/` — ingest orchestration, bats, launchd, contract
+- `ingest_*.go` — ingest orchestration, workers, and shared state
+- `scripts/playlist-ingest/` — help, compatibility wrappers, bats, launchd, contract
 - Release tarballs ship the binary plus `scripts/`; Homebrew moves that
   tree into `libexec`
 
@@ -42,8 +43,7 @@ scripts.
 
 - Go: `~/.claude/go.md` (no functional-options APIs).
 - Bash: `~/.claude/bash.md` before extending `scripts/*.sh`.
-- Do not rewrite `ingest.sh` in one shot; extract stateful slices
-  with bats staying green.
+- Keep ingest state in Go and exercise it through the CLI with bats.
 
 ## Homebrew
 

@@ -1,0 +1,41 @@
+{
+  "wireMagic": "pb3",
+  "events": [
+    {
+      "tStartMs": 0,
+      "dDurationMs": 0,
+      "id": 1
+    },
+    {
+      "dDurationMs": 1000,
+      "segs": [{ "utf8": "skipped, no tStartMs" }]
+    },
+    {
+      "tStartMs": 1500,
+      "dDurationMs": 2500,
+      "segs": [
+        { "utf8": "Hello " },
+        { "utf8": "from segs" }
+      ]
+    },
+    {
+      "tStartMs": 2500,
+      "dDurationMs": 100,
+      "segs": []
+    },
+    {
+      "tStartMs": 2750,
+      "segs": [{}, { "utf8": "Overlapping cue", "tOffsetMs": 0 }]
+    },
+    {
+      "tStartMs": 3000,
+      "dDurationMs": 500,
+      "segs": [{ "utf8": "\n" }]
+    },
+    {
+      "tStartMs": 4000,
+      "dDurationMs": 1000,
+      "segs": [{ "utf8": "Next cue &amp;" }]
+    }
+  ]
+}

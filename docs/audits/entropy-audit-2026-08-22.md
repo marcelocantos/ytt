@@ -138,8 +138,9 @@ Do not aggregate these into a scalar.
 
 - **Priority:** P1
 - **Dimensions:** Architecture topology; Change amplification; Local code quality
-- **Status:** observed fact
-- **Evidence:**
+- **Status:** closed (2026-11-20, 🎯T20.1)
+- **Closure:** the Go runner owns discovery, queue order, cursor advancement, health, and fan-out. Go workers own download pacing and analysis. The installed CLI enters Bash for ingest help, and the two legacy script paths forward direct invocations.
+- **Evidence (historical, 2026-08-22):**
   - `scripts/playlist-ingest/ingest.sh` is 851 lines: cursors, `.processed`, fan-out, staleness, ISSUES/finish, network gate (`ingest.sh:38-70`, `648-851`).
   - `main.go:161-187` `exec`s that script; Go owns transcript, index, and synopsis only.
   - `ingest-one.sh` is 220 lines of download/analyze/throttle/mutex (`ingest-one.sh:83-112`, `114-211`).
@@ -193,25 +194,26 @@ Do not aggregate these into a scalar.
 
 - **Priority:** P2
 - **Dimensions:** Correctness / verification
-- **Status:** observed fact
-- **Evidence:**
-  - `transcript.go:186-214` is the json3 event → `Snippet` conversion (the load-bearing transcript transform).
-  - Tests cover `findSubtitleFile` with empty `{}` files (`main_test.go:280-322`) and `Render`/`pyFloat` (`main_test.go:195-276`). No test unmarshals a real json3 `events` document.
-  - `fetch` is a var so CLI tests stub it (`main.go:27-30`, `main_test.go:54-60`).
-  - `STABILITY.md:140-142` still correctly names this gap (“canned-response fixture”).
-- **Mechanism:** yt-dlp json3 shape drift (new event types, missing `tStartMs`, HTML entities in `utf8`) becomes empty text or `ErrNoTranscript` only in production. The Python-era silent-empty class (`transcript.go:19-26`) is guarded at “no file” / “no snippets”, not at “malformed-but-present events”.
+- **Status:** closed (2026-11-20, 🎯T20.4)
+- **Closure:** the evidence below no longer reproduces on the shipped path. `TestFetchJSON3FixtureHumanAndASR` calls `Fetch` with a fake yt-dlp that writes `testdata/json3/captions.json3` and prints human metadata, then ASR metadata. The test asserts snippet text, start, duration, and `IsGenerated`. Cue text is the concatenation of `segs[].utf8` (`Hello from segs`), so skipping `segs` fails the test. No YouTube request is made.
+- **Evidence (historical, 2026-08-22):**
+  - `transcript.go` json3 event → `Snippet` conversion had no fixture.
+  - Tests covered `findSubtitleFile` with empty files and `Render`/`pyFloat`. No test unmarshalled a real json3 `events` document.
+  - `fetch` is a var so CLI tests can stub it. That stub remains for CLI tests; the fixture test calls `Fetch` directly.
+- **Mechanism:** yt-dlp json3 shape drift (new event types, missing `tStartMs`, HTML entities in `utf8`) becomes empty text or `ErrNoTranscript` only in production. The fixture checks empty and newline-only segments, overlapping events, and missing start, duration, and segment text fields.
 - **Blast radius:** every `ytt <id>` and every ingest download.
-- **Counterevidence checked:** `ErrNoTranscript` is distinct and tested (`main_test.go:175-191`, `296-301`). Human vs auto track preference is documented. Live YouTube is accepted residue, not a missing unit test of *our* parser.
-- **Smallest coherent remediation:** commit one canned json3 file (human + ASR) and assert snippet text/start/duration plus `IsGenerated`.
-- **Verification:** `go test` case that fails if the event loop skips `segs` text.
-- **Ratchet candidate:** a `testdata/*.json3` fixture test in CI (already runs `go test`).
+- **Counterevidence checked:** human vs auto track preference is asserted via `IsGenerated`. Live YouTube remains accepted residue. HTML entities are preserved as yt-dlp wrote them (`&amp;` stays `&amp;`); this fixture does not add a decoder.
+- **Smallest coherent remediation:** done — one canned json3 file, human and ASR metadata, snippet text/start/duration plus `IsGenerated`.
+- **Verification:** `go test -run TestFetchJSON3FixtureHumanAndASR`.
+- **Ratchet candidate:** `testdata/json3/captions.json3` in CI via `go test`.
 
 ### ENT-005: Install-layout search, timeout wrapper, and ingest-root default are copied, not owned
 
 - **Priority:** P2
 - **Dimensions:** Redundancy / sources of truth; Change amplification
-- **Status:** observed fact
-- **Evidence:**
+- **Status:** closed (2026-11-20, 🎯T20.5)
+- **Closure:** `bundledPath` resolves ingest help and the synopsis contract. The Go root resolver serves the runner, worker, and index. The runner and worker share one timeout check and wrapper and abort if coreutils is absent.
+- **Evidence (historical, 2026-08-22):**
   - `ingestScript` (`main.go:189-212`) and `bundledPath` (`synopsis.go:322-341`) duplicate executable-relative search (`scripts/…` vs `../libexec/…`).
   - `with_timeout` copied in `ingest.sh:296-303` and `ingest-one.sh:66-73`; both fall through to **no timeout** when `timeout`/`gtimeout` are missing (`ingest.sh:294-295`).
   - Default root `~/think/knowledge/youtube` in `ingest.sh:119`, `ingest-one.sh:48`, and `index.go:67-74`.
@@ -260,17 +262,19 @@ Do not aggregate these into a scalar.
 
 - **Priority:** P3
 - **Dimensions:** Redundancy / sources of truth
-- **Status:** observed fact
-- **Evidence:**
-  - `scripts/playlist-ingest/tests/mocks/claude` and `mocks/terminal-notifier` are tracked.
-  - No bats/lib.bash reference to `terminal-notifier`. Synopsis failure injection now lives in `mocks/ytt` (`MOCK_CLAUDE_*` knobs, `tests/mocks/ytt:17-67`).
-  - `lib.bash:4` comment still lists `claude` / `build-index.sh` as stubbed.
-- **Mechanism:** PATH-prepending unused mocks invites a future test to hit the old `claude -p` contract. The curl mock still implements Slack webhook POST (`mocks/curl:10-51`) for deleted `notify.sh`.
+- **Status:** closed (2026-11-20, 🎯T20.8)
+- **Closure:** the doubles named in the historical evidence are deleted, and the curl stub is only the network probe. `mocks.bats` fails if either double is back on the mock PATH or if the probe stub grows a webhook log again. `MOCK_CLAUDE_*` remains the ytt mock's failure-injection API. The 2026-08-22 suite was 62 bats; the suite has since grown, and this closure keeps the whole current bats run green.
+- **Evidence (historical, 2026-08-22):**
+  - The claude and terminal-notifier doubles under `tests/mocks/` were tracked.
+  - No bats file called the notifier double. Synopsis failure injection lived in `mocks/ytt`.
+  - `lib.bash` listed claude as stubbed.
+  - The curl mock implemented a Slack webhook POST for deleted `notify.sh`. Nothing read that log.
+- **Mechanism:** PATH-prepending unused mocks invited a future test to hit the old `claude -p` contract.
 - **Blast radius:** ingest bats only.
-- **Counterevidence checked:** unused files cannot change production. `MOCK_CLAUDE_*` names are living API for the ytt mock.
-- **Smallest coherent remediation:** delete `mocks/claude` and `mocks/terminal-notifier`; trim curl's webhook branch if no test reads `MOCK_CURL_POST_LOG`.
-- **Verification:** `rg terminal-notifier|mocks/claude` empty; bats still 62/62.
-- **Ratchet candidate:** none until deleted.
+- **Counterevidence checked:** production ingest never called those doubles. Achieved ledger rows still mention the old banner tool; that is history, not a PATH entry.
+- **Smallest coherent remediation:** done.
+- **Verification:** `bats scripts/playlist-ingest/tests/mocks.bats`, then the full bats suite.
+- **Ratchet candidate:** `mocks.bats`.
 
 ### ENT-009: Stability, audit-log, and achieved-target text are frozen on the Python product
 
@@ -310,10 +314,10 @@ Do not aggregate these into a scalar.
 | Synopsis format | `synopsis-contract.md` (declared SoT); `index.go` parser; `ytt synopsis` prompt | Prompt still says youtube-transcript-api (`synopsis.go:287`); parser and contract match (bats + Go tests) | Keep contract; fix prompt wording |
 | Install language | `go.mod` / README Homebrew / README pipx / STABILITY pipx | **Yes** (ENT-002) | Delete Python install path |
 | Ingest root default | ingest.sh, ingest-one.sh, index.go, README, STABILITY | Same string today | One helper before 1.0 rename |
-| Bundled-file resolution | `ingestScript`, `bundledPath` | Not yet | Dedup (ENT-005) |
-| Timeouts | two `with_timeout` copies; formula `coreutils` | Fallback is silent | Fail loud (ENT-005) |
-| Synopsis invocation | `ingest-one.sh` → `ytt synopsis`; README `claude` npm; dead `mocks/claude` | **Yes** | ENT-002, ENT-008 |
-| Alerting | blurter (code); T11/T13 acceptance still describes Slack DM / notify.sh / terminal-notifier | Historical target text only | Leave achieved rows; delete dead mocks |
+| Bundled-file resolution | `bundledPath` | Yes | Fake libexec tree (ENT-005) |
+| Timeouts | `ingest_process.go`; formula `coreutils` | Yes | Missing coreutils fails preflight (ENT-005) |
+| Synopsis invocation | `ingest-one.sh` → `ytt synopsis`; README `claude` npm | **Yes** | ENT-002; ENT-008 closed (dead doubles removed) |
+| Alerting | blurter (code); T11/T13 acceptance still describes Slack DM / notify.sh / the old banner tool | Historical target text only | Leave achieved rows; ENT-008 closed |
 | `download_complete` | ingest.sh (arg = id) vs ingest-one.sh (uses `$DIR`) | Same predicate | Acceptable duplication across process boundary |
 | Version | `main.go:22` `0.11.0`; Makefile `git describe`; release.yml greps `main.go` | Branch is unreleased work still labeled 0.11.0 | Release skill owns the bump |
 
@@ -345,7 +349,7 @@ Overlap with entropy: ENT-003/ENT-007 are the items that would become hygiene `c
 | Property | Decided by | Notes |
 |---|---|---|
 | CLI flags, exit codes, ID extract, render, pyFloat JSON | Shipped: `go test` | Hermetic |
-| json3 event parsing | **Nothing** | ENT-004 |
+| json3 event parsing | Shipped: `TestFetchJSON3FixtureHumanAndASR` on `testdata/json3/captions.json3` | ENT-004 closed |
 | Live yt-dlp / YouTube captions | Accepted risk / manual | CI must not hit YouTube |
 | Cursor protocol, orphan sweep, queue, staleness, alerts, download/analyze | Shipped: 62 bats | This audit ran them on bash 5.3; CI also runs bash 3.2 |
 | `ytt build-index` table/TL;DR/Caveat | Shipped: Go tests + build-index.bats | |

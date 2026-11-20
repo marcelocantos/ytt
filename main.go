@@ -13,8 +13,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
-	"syscall"
 
 	"github.com/marcelocantos/claudia"
 )
@@ -59,8 +57,7 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	// `ingest` is a passthrough to the bundled workflow; short-circuit before
-	// flag parsing so its own flags reach it untouched.
+	// Subcommands parse their own flags.
 	if len(args) > 0 && args[0] == "ingest" {
 		return runIngest(args[1:], stdout, stderr)
 	}
@@ -72,6 +69,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if len(args) > 0 && args[0] == "ingest-control" {
 		return cmdIngestControl(args[1:], os.Stdin, stdout, stderr)
+	}
+	if len(args) > 0 && args[0] == "ingest-worker" {
+		return runIngestWorker(args[1:], stderr)
+	}
+	if len(args) > 0 && args[0] == "ingest-run" {
+		return runIngestPipeline(args[1:], stdout, stderr)
 	}
 
 	fs := flag.NewFlagSet("ytt", flag.ContinueOnError)
@@ -166,55 +169,32 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return exitCode
 }
 
-// runIngest execs the bundled ingest workflow.
-//
-// The scripts are resolved relative to the executable because they are part of
-// the same package — unlike user configuration, which must never be resolved
-// that way (a package-managed prefix is replaced wholesale on upgrade; doing
-// this to channels.yaml cost fifteen days of silent no-ops).
+// A separate runner process lets the supervisor drain the whole tree on
+// shutdown, including GNU timeout groups and nested worker subprocesses.
 func runIngest(args []string, stdout, stderr io.Writer) int {
-	script, err := ingestScript()
+	var bin string
+	var err error
+	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h") {
+		bin, err = bundledPath("scripts", "playlist-ingest", "ingest.sh")
+	} else {
+		bin, err = os.Executable()
+		args = append([]string{"ingest-run"}, args...)
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "ytt: %v\n", err)
 		return 1
 	}
-	cmd := exec.Command(script, args...)
+	cmd := exec.Command(bin, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, stdout, stderr
-	if err := cmd.Run(); err != nil {
+	// Stay in launchd's process group. Children that call setpgid (GNU
+	// timeout) are reaped by runSupervised on SIGTERM/SIGINT.
+	if err := runSupervised(cmd); err != nil {
 		var ee *exec.ExitError
 		if errors.As(err, &ee) {
-			if st, ok := ee.Sys().(syscall.WaitStatus); ok {
-				return st.ExitStatus()
-			}
-			return 1
+			return ingestExitCode(err)
 		}
 		fmt.Fprintf(stderr, "ytt: running ingest: %v\n", err)
 		return 1
 	}
 	return 0
-}
-
-func ingestScript() (string, error) {
-	exe, err := os.Executable()
-	if err != nil {
-		return "", fmt.Errorf("locating the ytt binary: %w", err)
-	}
-	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
-		exe = resolved
-	}
-	dir := filepath.Dir(exe)
-	// Installed layout puts the binary in libexec beside scripts/; a source
-	// checkout has scripts/ beside the built binary. Try both, and the parent
-	// for a bin/ -> libexec/ arrangement.
-	candidates := []string{
-		filepath.Join(dir, "scripts", "playlist-ingest", "ingest.sh"),
-		filepath.Join(dir, "..", "libexec", "scripts", "playlist-ingest", "ingest.sh"),
-	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			return c, nil
-		}
-	}
-	return "", fmt.Errorf("ingest script not found near %s "+
-		"(this build was not packaged with the playlist-ingest scripts)", dir)
 }

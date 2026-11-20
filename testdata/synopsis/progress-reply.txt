@@ -1,0 +1,19 @@
+Now I have the full transcript. Writing the synopsis.
+
+preparing-synopsis
+
+ai-labs-agent-liability.md
+
+# Agent liability
+
+Source: https://www.youtube.com/watch?v=dQw4w9WgXcQ
+
+**TL;DR**: The discussion separates model behaviour from the operator’s duty to monitor deployments.
+
+## Synopsis
+
+The speaker compares responsibility for deployment decisions with responsibility for the model’s output.
+
+## Key Takeaways
+
+- Track which decisions an operator delegates to an agent.

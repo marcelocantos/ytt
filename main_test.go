@@ -5,6 +5,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -16,4 +17,23 @@ func TestMain(m *testing.M) {
 		_ = os.Setenv("CLAUDIA_NO_BROKER", "1")
 	}
 	os.Exit(m.Run())
+}
+
+func TestBundledPathFromLibexec(t *testing.T) {
+	prefix := t.TempDir()
+	exe := filepath.Join(prefix, "bin", "ytt")
+	scripts := filepath.Join(prefix, "libexec", "scripts", "playlist-ingest")
+	if err := os.MkdirAll(scripts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ingest.sh", "ingest-one.sh", "synopsis-contract.md"} {
+		want := filepath.Join(scripts, name)
+		if err := os.WriteFile(want, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		got, err := bundledPathFrom(exe, "scripts", "playlist-ingest", name)
+		if err != nil || got != want {
+			t.Fatalf("bundled %s: got %q, %v, want %q", name, got, err, want)
+		}
+	}
 }

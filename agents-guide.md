@@ -56,8 +56,8 @@ Agent tips:
   - Without -t/--json, the transcript is a single long line — good for
     passing directly into an LLM prompt or piping through `wc -w`.
   - Errors are plain text; no need to parse JSON.
-  - `ytt ingest` is a thin wrapper around the bundled bash workflow under
-    scripts/playlist-ingest/. Configure via env vars (see README §Playlist
+  - `ytt ingest` supervises the Go runner and its download and analyze workers.
+    Configure via env vars (see README §Playlist
     ingest); requires `yt-dlp`, `jq`, `yq`, and `timeout`/`gtimeout` on PATH.
     Synopses are `ytt synopsis` (Claudia), not `claude -p`.
     Claudia skips orange/red providers for background synopses, even when a

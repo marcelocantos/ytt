@@ -16,8 +16,13 @@ import (
 	"github.com/marcelocantos/claudia"
 )
 
+func synopsisBodyForTest(title, tldr string) string {
+	return "# " + title + "\n\nSource: https://youtu.be/dQw4w9WgXcQ\n\n**TL;DR**: " + tldr +
+		"\n\n## Synopsis\n\nThe speaker explains the main claim.\n\n## Key Takeaways\n\n- Check the claim.\n"
+}
+
 func TestParseSynopsisReplySlugThenBody(t *testing.T) {
-	slug, body, err := parseSynopsisReply("agent-memory.md\n\n# Title\n\n**TL;DR**: A claim.\n")
+	slug, body, err := parseSynopsisReply("agent-memory.md\n\n" + synopsisBodyForTest("Title", "A claim."))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +40,7 @@ func TestParseSynopsisReplyNormalisesSlugLine(t *testing.T) {
 		{"a-day-in-the-life-shop-workflow.md", "a-day-in-the-life-shop.md"},
 		{"`agent-memory`", "agent-memory.md"},
 	} {
-		slug, body, err := parseSynopsisReply(tc.first + "\n\n# Title\n\n**TL;DR**: A claim.\n")
+		slug, body, err := parseSynopsisReply(tc.first + "\n\n" + synopsisBodyForTest("Title", "A claim."))
 		if err != nil {
 			t.Errorf("%q: %v", tc.first, err)
 			continue
@@ -50,7 +55,7 @@ func TestParseSynopsisReplyNormalisesSlugLine(t *testing.T) {
 }
 
 func TestParseSynopsisReplySkipsLeadingNarration(t *testing.T) {
-	slug, body, err := parseSynopsisReply("Now I have the full transcript. Writing the synopsis.\n\nai-labs-agent-liability\n\n# Title\n\n**TL;DR**: A claim.\n")
+	slug, body, err := parseSynopsisReply("Now I have the full transcript. Writing the synopsis.\n\nai-labs-agent-liability\n\n" + synopsisBodyForTest("Title", "A claim."))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,7 +72,7 @@ func TestParseSynopsisReplyRejectsNarrationOnly(t *testing.T) {
 }
 
 func TestParseSynopsisReplyHeadingFallback(t *testing.T) {
-	slug, _, err := parseSynopsisReply("# Hot Water Freezes Faster\n\n**TL;DR**: Mpemba.\n")
+	slug, _, err := parseSynopsisReply(synopsisBodyForTest("Hot Water Freezes Faster", "Mpemba."))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,9 +94,10 @@ func TestFormatSynopsisPickIncludesEffort(t *testing.T) {
 }
 
 func TestParseSynopsisReplyRejectsMissingTLDR(t *testing.T) {
-	_, _, err := parseSynopsisReply("topic.md\n\n# Title\n\nno tldr here\n")
-	if err == nil {
-		t.Fatal("expected error")
+	body := strings.ReplaceAll(synopsisBodyForTest("Title", "A claim."), "**TL;DR**: A claim.\n\n", "")
+	_, _, err := parseSynopsisReply("test-topic.md\n\n" + body)
+	if err == nil || !strings.Contains(err.Error(), "missing **TL;DR**: line") {
+		t.Fatalf("want missing TL;DR error, got %v", err)
 	}
 }
 
@@ -151,14 +157,14 @@ func TestGenerateSynopsisRunsTheResolvedPickOnce(t *testing.T) {
 	var tried []string
 	runSynopsisProvider = func(_ context.Context, provider, model, _, _ string) (string, error) {
 		tried = append(tried, provider+"/"+model)
-		return "topic.md\n\n# T\n\n**TL;DR**: ok.\n", nil
+		return "test-topic.md\n\n" + synopsisBodyForTest("T", "ok."), nil
 	}
 	var stderr bytes.Buffer
 	slug, _, used, err := generateSynopsis(context.Background(), testPick("grok", "grok-4.5"), "p", t.TempDir(), &stderr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if used != "grok/grok-4.5" || slug != "topic.md" {
+	if used != "grok/grok-4.5" || slug != "test-topic.md" {
 		t.Fatalf("used=%s slug=%s tried=%v", used, slug, tried)
 	}
 	if len(tried) != 1 {
@@ -226,7 +232,7 @@ func TestCmdSynopsisWritesFile(t *testing.T) {
 	restore := runSynopsisProvider
 	t.Cleanup(func() { runSynopsisProvider = restore })
 	runSynopsisProvider = func(_ context.Context, _, _, _, _ string) (string, error) {
-		return "from-test.md\n\n# Title\n\n**TL;DR**: written by test.\n", nil
+		return "from-test.md\n\n" + synopsisBodyForTest("Title", "written by test."), nil
 	}
 	dir := t.TempDir()
 	contract := filepath.Join(dir, "contract.md")
@@ -317,6 +323,65 @@ func TestCmdSynopsisUnusableReplyExit1(t *testing.T) {
 	}, &out, &errb)
 	if code != 1 {
 		t.Fatalf("exit %d, want 1 (per-video fail, not 255 queue abort) stderr=%s", code, errb.String())
+	}
+}
+
+func TestCmdSynopsisReplyReplay(t *testing.T) {
+	reply, err := os.ReadFile("testdata/synopsis/progress-reply.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const slug = "ai-labs-agent-liability.md"
+	_, body, _ := strings.Cut(string(reply), slug+"\n\n")
+	for _, tc := range []struct {
+		name, reply, want string
+	}{
+		{"progress", string(reply), body},
+		{"malformed", slug + "\n\n# Agent liability\n\n**TL;DR**: No source or sections.\n", ""},
+		{"ambiguous", string(reply) + "\nother-topic.md\n\n" + body, ""},
+		{"empty takeaway list", strings.ReplaceAll(string(reply), "- Track which decisions an operator delegates to an agent.\n", ""), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origLoad, origRes, origRun := loadSynopsisPlanUsage, resolveSynopsis, runSynopsisProvider
+			t.Cleanup(func() { loadSynopsisPlanUsage, resolveSynopsis, runSynopsisProvider = origLoad, origRes, origRun })
+			loadSynopsisPlanUsage = func(context.Context) ([]claudia.PlanUsage, error) { return nil, nil }
+			resolveSynopsis = func(context.Context, claudia.ModelPredicates) (claudia.ModelPick, error) {
+				return testPick("grok", "grok-4.5"), nil
+			}
+			calls := 0
+			runSynopsisProvider = func(context.Context, string, string, string, string) (string, error) {
+				calls++
+				return tc.reply, nil
+			}
+			dir := t.TempDir()
+			contract, err := filepath.Abs("scripts/playlist-ingest/synopsis-contract.md")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("YOUTUBE_SYNOPSIS_CONTRACT", contract)
+			var out, errb bytes.Buffer
+			code := run([]string{"synopsis", "--dir", dir, "--title", "Agent liability", "--url", "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}, &out, &errb)
+			files, err := os.ReadDir(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls != 1 {
+				t.Fatalf("provider called %d times", calls)
+			}
+			if tc.want == "" {
+				if code != 1 || out.Len() != 0 || len(files) != 0 {
+					t.Fatalf("exit=%d stdout=%q files=%v; want a rejected reply with no write", code, &out, files)
+				}
+				return
+			}
+			if code != 0 || out.String() != slug+"\n" || len(files) != 1 {
+				t.Fatalf("exit=%d stdout=%q files=%v stderr=%s", code, &out, files, &errb)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, slug))
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("synopsis = %q, %v; want %q", got, err, tc.want)
+			}
+		})
 	}
 }
 
@@ -514,7 +579,7 @@ func TestCmdSynopsisCreatesTaskOnGreenProvider(t *testing.T) {
 	called := false
 	runSynopsisProvider = func(context.Context, string, string, string, string) (string, error) {
 		called = true
-		return "green-provider.md\n\n# Title\n\n**TL;DR**: created.\n", nil
+		return "green-provider.md\n\n" + synopsisBodyForTest("Title", "created."), nil
 	}
 	resolveSynopsis = func(_ context.Context, pred claudia.ModelPredicates) (claudia.ModelPick, error) {
 		if !pred.Background || len(pred.ExcludeProviders) != 0 {
