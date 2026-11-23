@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const watchdogExpired = 124
@@ -82,6 +83,25 @@ func (r *ingestRun) analyzeBatch() (analyzed, rc int) {
 	if r.stage == downloadStage || r.spendLimited {
 		return 0, 0
 	}
+	// launchd only serializes each job with itself. A manual combined or
+	// analyze run can overlap it, so hold one lock per content root across
+	// the pending scan, provider calls, and outcome accounting. Keep the
+	// inode after closing: removing it could admit a second lock holder.
+	lock, err := os.OpenFile(filepath.Join(r.root, ".analyze.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		r.issue("could not open analysis lock: " + err.Error())
+		return 0, 1
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			r.deferred = true
+			r.log("analysis deferred (another analyze batch is running)")
+			return 0, 0
+		}
+		r.issue("could not lock analysis batch: " + err.Error())
+		return 0, 1
+	}
 	pending, err := r.pendingAnalysis()
 	if err != nil {
 		r.issue("could not scan for pending analysis: " + err.Error())
@@ -92,9 +112,12 @@ func (r *ingestRun) analyzeBatch() (analyzed, rc int) {
 	}
 	r.log("analyzing %d videos", len(pending))
 	marker := filepath.Join(r.root, ".spend-limit")
-	if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
-		r.issue("could not reset synopsis capacity marker: " + err.Error())
-		return 0, 1
+	backendMarker := filepath.Join(r.root, ".synopsis-backend-unavailable")
+	for _, path := range []string{marker, backendMarker} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			r.issue("could not reset synopsis outcome marker: " + err.Error())
+			return 0, 1
+		}
 	}
 	rc = r.fanout(analyzeStage, r.analyzeWorkers, pending)
 	if isRegularFile(marker) {
@@ -103,7 +126,14 @@ func (r *ingestRun) analyzeBatch() (analyzed, rc int) {
 			r.issue("could not remove synopsis capacity marker: " + err.Error())
 		}
 	}
-	if rc == watchdogExpired && !r.spendLimited {
+	backendLost := isRegularFile(backendMarker)
+	if backendLost {
+		if err := os.Remove(backendMarker); err != nil {
+			r.issue("could not remove synopsis backend marker: " + err.Error())
+		}
+		r.issue("synopsis backend unavailable; batch stopped, downloads kept for retry")
+	}
+	if rc == watchdogExpired && !r.spendLimited && !backendLost {
 		r.watchdogFired(analyzeStage)
 	}
 	processed, err := readIngestSet(filepath.Join(r.root, ".processed"))
@@ -117,6 +147,9 @@ func (r *ingestRun) analyzeBatch() (analyzed, rc int) {
 	}
 	left := len(pending) - analyzed
 	switch {
+	case backendLost:
+		r.log("analyzed %d, %d pending after synopsis backend loss", analyzed, left)
+		rc = 1
 	case r.spendLimited:
 		r.log("analyzed %d, %d deferred (synopsis providers at capacity)", analyzed, left)
 		rc = 0

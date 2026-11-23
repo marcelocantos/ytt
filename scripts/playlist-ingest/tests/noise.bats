@@ -8,9 +8,9 @@ load lib
     export MOCK_SYNOPSIS_PREFLIGHT_FAIL=1
     run_ingest --analyze
     [ "$status" -eq 1 ]
-    [[ "$output" == *"backlog not dispatched"* ]]
-    ! grep -q 'analyze start' "$ROOT/.ingest.log"
-    [[ "$(reported)" == *"send problem"* ]]
+    [[ "$output" == *"backlog not dispatched"* ]] || false
+    ! grep -q 'analyze start' "$ROOT/.ingest.log" || false
+    [[ "$(reported)" == *"send problem"* ]] || false
 }
 
 @test "capacity preflight quietly defers even with a stale liveness stamp" {
@@ -18,7 +18,7 @@ load lib
     export MOCK_SYNOPSIS_PREFLIGHT_CAPACITY=1
     run_ingest --analyze
     [ "$status" -eq 0 ]
-    [[ "$output" == *"analysis deferred"* ]]
+    [[ "$output" == *"analysis deferred"* ]] || false
     [ -z "$(reported)" ]
 }
 
@@ -30,7 +30,10 @@ load lib
     export YOUTUBE_INGEST_ANALYZE_CONCURRENCY=1
     export MOCK_SYNOPSIS_BACKEND_FAIL=1
     run_ingest --analyze
+    printf '%s\n' "$output"
     [ "$status" -eq 1 ]
+    [[ "$output" == *"synopsis backend unavailable"* ]] || false
+    [[ "$output" != *"watchdog fired"* ]] || false
     [ "$(grep -c 'analyze start' "$ROOT/.ingest.log")" -eq 1 ]
     [ "$(grep -c '^send problem' "$BLURTER_LOG")" -eq 1 ]
     [ ! -f "$ROOT/.spend-limit" ]
@@ -42,7 +45,7 @@ load lib
     export MOCK_YTT_RATE_LIMIT=VID901-----,VID902-----,VID903-----
     run_ingest --download
     [ "$status" -eq 0 ]
-    [[ "$output" == *"downloads deferred after YouTube throttling"* ]]
+    [[ "$output" == *"downloads deferred after YouTube throttling"* ]] || false
     [ -z "$(reported)" ]
     [ "$(grep -c 'download start' "$ROOT/.ingest.log")" -eq 1 ]
     # No discovery, fetch, unhealthy event, or false recovery on the next tick.
@@ -50,8 +53,8 @@ load lib
     set_last_ingest_days_ago 15
     run_ingest --download
     [ "$status" -eq 0 ]
-    [[ "$output" == *"YouTube download deferred until"* ]]
-    [[ "$output" != *"playlist="* ]]
+    [[ "$output" == *"YouTube download deferred until"* ]] || false
+    [[ "$output" != *"playlist="* ]] || false
     [ -z "$(reported)" ]
     [ "$(grep -c 'download start' "$ROOT/.ingest.log")" -eq 1 ]
 }

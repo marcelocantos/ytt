@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -23,11 +24,39 @@ import (
 const ingestListingPrint = "%(id)s\t%(availability)s"
 const channelWalkLimit = 50
 
-// dryFeed is one channel's pending ids, held in memory so --dry-run can
-// build the queue without writing cursor or .discovered files.
-type dryFeed struct {
-	handle string
-	ids    []string
+// channelScanLimit bounds how far a walk that has already queued
+// channelWalkLimit ids keeps reading to find its cursor. Meeting the cursor
+// means the channel really has that many new uploads; not meeting it means
+// the cursor video left the feed.
+const channelScanLimit = 500
+
+// channelFeed is one channel's walk, held in memory by the run that walked
+// it. Only a run that walks a channel writes its cursor: the analyze stage
+// never touches .channels/, so a download tick and a concurrent analyze tick
+// share no channel state, and a download tick's cursor does not depend on
+// another process finding a file it left behind.
+type channelFeed struct {
+	handle, marker string
+	cursor         string   // the trusted cursor the walk stopped at ("" if none)
+	ids            []string // unprocessed ids to fetch, newest first
+	listed         []string // every public id the walk saw above the cursor, newest first
+	complete       bool     // listed reaches the cursor: the walk was not truncated
+}
+
+// channelCursor returns the newest processed id below which every listed id
+// is processed or rejected, or "" while the oldest listed id is still open.
+// Advancing only over that prefix is what keeps unfinished work above the
+// cursor.
+func channelCursor(listed []string, processed, rejected map[string]bool) string {
+	cursor := ""
+	for i := len(listed) - 1; i >= 0; i-- {
+		if id := listed[i]; processed[id] {
+			cursor = id
+		} else if !rejected[id] {
+			break
+		}
+	}
+	return cursor
 }
 
 var ingestChannelID = regexp.MustCompile(`^UC[A-Za-z0-9_-]{22}$`)
@@ -74,29 +103,13 @@ func (r *ingestRun) discover() ([]string, error) {
 	}
 
 	sources := [][]string{playlist, queue}
-	if r.dry {
-		// Sort as ReadDir sorts "<handle>.discovered" in a real run: plain
-		// handle order differs when one handle prefixes another ("ab-c.discovered"
-		// sorts before "ab.discovered").
-		feeds := append([]dryFeed(nil), r.dryFeeds...)
-		sort.Slice(feeds, func(i, j int) bool { return feeds[i].handle+".discovered" < feeds[j].handle+".discovered" })
-		for _, feed := range feeds {
-			sources = append(sources, feed.ids)
-		}
-	} else {
-		entries, err := os.ReadDir(channelDir)
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range entries {
-			if name := entry.Name(); !strings.HasPrefix(name, ".") && strings.HasSuffix(name, ".discovered") {
-				ids, err := readIngestLines(filepath.Join(channelDir, name))
-				if err != nil {
-					return nil, err
-				}
-				sources = append(sources, ids)
-			}
-		}
+	// Keep the order earlier versions read "<handle>.discovered" files from
+	// disk in: plain handle order differs when one handle prefixes another
+	// ("ab-c.discovered" sorts before "ab.discovered").
+	feeds := slices.Clone(r.feeds)
+	sort.SliceStable(feeds, func(i, j int) bool { return feeds[i].handle+".discovered" < feeds[j].handle+".discovered" })
+	for _, feed := range feeds {
+		sources = append(sources, feed.ids)
 	}
 
 	// Queue recovery first, then mix each source's newest remaining ID at
@@ -279,8 +292,16 @@ func (r *ingestRun) discoverChannels(dir string, processed, rejected map[string]
 }
 
 func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, rejected map[string]bool) error {
-	discovered := marker + ".discovered"
-	partial := discovered + ".partial"
+	if !r.dry {
+		// Earlier versions kept each walk in these files until the end of
+		// the tick, where either scheduled job could consume them. The walk
+		// is held in memory now; drop what an older binary left.
+		for _, path := range []string{marker + ".discovered", marker + ".discovered.partial"} {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
 	boot := !isRegularFile(marker)
 	var cursor string
 	if !boot {
@@ -290,12 +311,14 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 		}
 		cursor = strings.TrimRight(string(data), "\n")
 		if !processed[cursor] {
-			r.log("channel @%s: cursor %s not in .processed; treating as stale and walking past", handle, cursor)
-			cursor = ""
+			// Walking past an untrusted cursor would queue the channel's
+			// whole back catalogue.
+			r.log("channel @%s: cursor %s not in .processed; treating as stale and re-bootstrapping from the newest upload", handle, cursor)
+			cursor, boot = "", true
 		}
 	}
 
-	var pending []string
+	var pending, listed []string
 	var latest string
 	channelArgs := []string{"yt-dlp", "--flat-playlist", "--lazy-playlist"}
 	if boot {
@@ -306,12 +329,19 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 	cmd.Stderr = &stderr
 	// Stopping at the walk limit is a truncated feed: streamIngestFeed
 	// returns 0 for an intentional stop (the cursor), so the limit has to
-	// be remembered separately or the cursor advances past ids never stored.
-	limited := false
+	// be remembered separately or the cursor advances past ids never seen.
+	limited, metCursor, scanned := false, false, 0
 	seen := make(map[string]bool)
 	rc, err := streamIngestFeed(cmd, func(line string) (bool, error) {
 		if id, _, _ := strings.Cut(line, "\t"); cursor != "" && id == cursor {
+			metCursor = true
 			return true, nil
+		}
+		if limited {
+			// Past the walk limit: queue nothing more, only look for the
+			// cursor so a vanished one is told apart from a busy channel.
+			scanned++
+			return scanned >= channelScanLimit, nil
 		}
 		id, err := r.listingID(line, rejected)
 		if err != nil || id == "" {
@@ -321,21 +351,21 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 			r.log("dropping junk id from queue: %s", id)
 			return false, nil
 		}
-		if rejected[id] {
+		if rejected[id] || seen[id] {
 			return false, nil
 		}
 		if boot {
 			latest = id
 			return true, nil
 		}
-		if processed[id] || seen[id] {
-			return false, nil
+		if !processed[id] {
+			if len(pending) >= channelWalkLimit {
+				limited = true
+				return false, nil
+			}
+			pending = append(pending, id)
 		}
-		if len(pending) >= channelWalkLimit {
-			limited = true
-			return true, nil
-		}
-		pending = append(pending, id)
+		listed = append(listed, id)
 		seen[id] = true
 		return false, nil
 	})
@@ -345,13 +375,29 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 	if rc == 0 {
 		fmt.Fprint(r.stderr, stderr.String())
 	}
-	if !r.dry && (rc == 0 && len(pending) == 0 && latest == "" || boot && processed[latest]) {
-		// A fresh walk replaces the previous discovery, including when
-		// the entries recorded before an interruption are now gone.
-		for _, path := range []string{discovered, partial} {
-			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+	if cursor != "" && !metCursor && rc == 0 {
+		// The feed ended, or ran on for channelScanLimit ids past a full
+		// walk, without the cursor: its video was deleted, privated or
+		// members-locked. Start over from the newest upload, as a first
+		// walk does, instead of ingesting the channel's history.
+		newest := ""
+		if len(listed) > 0 {
+			newest = listed[0]
+		}
+		if scanned >= channelScanLimit {
+			r.issue(fmt.Sprintf("channel @%s: cursor %s not met within %d videos past the %d-video walk limit; re-bootstrapping from the newest upload %s — uploads between are not ingested", handle, cursor, channelScanLimit, channelWalkLimit, newest))
+		} else {
+			r.log("channel @%s: cursor %s is no longer in the feed; re-bootstrapping from the newest upload %s", handle, cursor, newest)
+		}
+		boot, latest = true, newest
+		if latest == "" {
+			if !r.dry {
+				if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
 			}
+			r.log("channel @%s: no public video to re-bootstrap from", handle)
+			return nil
 		}
 	}
 	if boot && latest != "" {
@@ -363,14 +409,29 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 			}
 			r.log("channel @%s: bootstrapped, cursor=%s (already processed)", handle, latest)
 		} else {
-			if r.dry {
-				r.dryFeeds = append(r.dryFeeds, dryFeed{handle: handle, ids: []string{latest}})
-			} else if err := writeIngestFile(discovered, []byte(latest+"\n")); err != nil {
-				return err
+			// A cursor left from before (stale or vanished) must not be
+			// walked to again; the first tick that sees latest processed
+			// writes the new one.
+			if !r.dry {
+				if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
 			}
+			r.feeds = append(r.feeds, channelFeed{handle: handle, marker: marker, ids: []string{latest}, listed: []string{latest}, complete: true})
 			r.log("channel @%s: bootstrapping with %s (cursor deferred)", handle, latest)
 		}
 		return nil
+	}
+	truncated := rc != 0 || limited
+	walk := channelFeed{handle: handle, marker: marker, cursor: cursor, ids: pending, listed: listed, complete: !truncated}
+	if !truncated {
+		// The walk saw every id down to the cursor, so the cursor can move
+		// now over what earlier ticks finished. This is the only advance a
+		// download-only tick gets: its own fetches are analyzed by the other
+		// job, after this run has ended.
+		if err := r.moveCursor(&walk, processed, rejected); err != nil {
+			return err
+		}
 	}
 	if len(pending) == 0 {
 		if rc != 0 && !(boot && rc == 141) {
@@ -384,7 +445,6 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 		}
 		return nil
 	}
-	truncated := rc != 0 || limited
 	if truncated {
 		r.discoveryFailures++
 		if limited {
@@ -396,25 +456,29 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 	} else {
 		r.log("channel @%s: pending=%d (cursor advance deferred to post-fan-out)", handle, len(pending))
 	}
-	if r.dry {
-		r.dryFeeds = append(r.dryFeeds, dryFeed{handle: handle, ids: append([]string(nil), pending...)})
+	r.feeds = append(r.feeds, walk)
+	return nil
+}
+
+// moveCursor writes the channel cursor forward to the end of the finished
+// prefix of a complete walk. It never moves a truncated walk's cursor.
+func (r *ingestRun) moveCursor(walk *channelFeed, processed, rejected map[string]bool) error {
+	if !walk.complete {
 		return nil
 	}
-	if truncated {
-		// Write the marker first. A crash between the writes must never
-		// let a later tick advance over discoveries from a truncated feed.
-		if err := writeIngestFile(partial, nil); err != nil {
-			return err
-		}
+	next := channelCursor(walk.listed, processed, rejected)
+	if next == "" || next == walk.cursor {
+		return nil
 	}
-	if err := writeIngestFile(discovered, []byte(strings.Join(pending, "\n")+"\n")); err != nil {
+	if r.dry {
+		r.log("dry run: channel @%s: cursor would move to %s", walk.handle, next)
+		return nil
+	}
+	if err := writeIngestFile(walk.marker, []byte(next+"\n")); err != nil {
 		return err
 	}
-	if !truncated {
-		if err := os.Remove(partial); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
+	r.log("channel @%s: cursor → %s", walk.handle, next)
+	walk.cursor = next
 	return nil
 }
 

@@ -276,6 +276,10 @@ func (w *ingestWorker) analyze() int {
 		w.log("synopsis model at capacity; aborting analyze so the rest defers (exit 255 stops xargs)")
 		return workerStopQueue
 	case synopsisBackendExit:
+		if err := os.WriteFile(filepath.Join(w.root, ".synopsis-backend-unavailable"), nil, 0o644); err != nil {
+			w.log("could not mark synopsis backend loss: %v", err)
+			return 1
+		}
 		w.log("synopsis backend unavailable; stopping the batch, downloads kept for retry")
 		return workerStopQueue
 	case 0:

@@ -30,7 +30,7 @@ type ingestRun struct {
 	dry, spendLimited, deferred   bool
 	discoveryFailures             int
 	issues                        []string
-	dryFeeds                      []dryFeed
+	feeds                         []channelFeed
 	concurrency, analyzeWorkers   int
 	batch, watchdog, staleDays    int
 }
@@ -138,7 +138,7 @@ parsed:
 	if analyzeRC != 0 {
 		runRC = analyzeRC
 	}
-	if err := advanceIngestCursors(r.root, func(line string) { r.log("%s", line) }); err != nil {
+	if err := r.advanceCursors(); err != nil {
 		r.issue("could not advance channel cursors: " + err.Error())
 	}
 	if r.discoveryFailures > 0 {

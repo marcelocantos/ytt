@@ -41,12 +41,14 @@
 # uploads beyond the cursor.
 #
 # Cursor invariant: a cursor file should ALWAYS name an ID present in
-# .processed. The cursor advances after the worker pool drains, walking
-# this run's discoveries oldest-first and stopping at the first ID that
-# didn't land. Failed ingests stay above the cursor and get retried next
-# run. If a stale cursor is encountered (not in .processed — a relic of
-# an older speculative-advance bug), it is distrusted and the walk
-# proceeds past it, bounded by a safety limit.
+# .processed. Only a run that walks the channel (the download stage) moves
+# it: each complete walk, and again after that run's fan-out, the cursor
+# moves to the newest processed ID below which every listed ID is processed
+# or recorded failed. A truncated walk never moves it. Failed ingests stay
+# above the cursor and get retried next run. A cursor that is not in
+# .processed (a relic of an older speculative-advance bug), or whose video
+# has left the feed (deleted, privated, members-only), is dropped and the
+# channel re-bootstraps from its newest upload: no backfill either way.
 #
 # Concurrency: $YOUTUBE_INGEST_CONCURRENCY (default 4).
 # Queue file:  $YOUTUBE_INGEST_QUEUE    (default $STATE_DIR/backfill.ids)

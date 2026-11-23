@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -57,9 +58,9 @@ func TestChannelWalkBoundariesAndResume(t *testing.T) {
 						lines = append(lines, id+"\tNA", "junk", "MEMBER00001\tsubscriber_only")
 					}
 				}
-				if count != 351 || tick == 0 {
-					lines = append(lines, cursor+"\tNA", "HISTORY0001\tNA")
-				}
+				// The cursor stays listed: a cursor that leaves the feed
+				// re-bootstraps the channel (TestChannelWalkVanishedCursor).
+				lines = append(lines, cursor+"\tNA", "HISTORY0001\tNA")
 				mustReview(t, os.WriteFile(feed, []byte(strings.Join(lines, "\n")), 0o644))
 				processed, err := readIngestSet(ledger)
 				mustReview(t, err)
@@ -68,18 +69,18 @@ func TestChannelWalkBoundariesAndResume(t *testing.T) {
 				r := &ingestRun{root: root, state: root, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{}}
 				prior := mustRead(marker)
 				mustReview(t, r.discoverChannel(marker, "boundary", "https://example.test/feed", processed, rejected))
-				got, err := readIngestLines(marker + ".discovered")
-				mustReview(t, err)
+				walk := lastWalk(r)
+				got := walk.ids
 				want := remaining[:min(len(remaining), 50)]
 				if !slices.Equal(got, want) {
 					t.Fatalf("tick %d: got %v, want %v", tick, got, want)
 				}
-				if partial := isRegularFile(marker + ".discovered.partial"); partial != (len(remaining) > 50) {
-					t.Fatalf("tick %d: partial = %v, remaining %d", tick, partial, len(remaining))
+				if truncated := len(r.feeds) > 0 && !walk.complete; truncated != (len(remaining) > 50) {
+					t.Fatalf("tick %d: truncated = %v, remaining %d", tick, truncated, len(remaining))
 				}
 				if count == 351 && tick == 0 {
 					// The process stops after part of the batch lands, before
-					// advanceIngestCursors consumes its saved state.
+					// its end-of-tick cursor advance.
 					for _, id := range want[:16] {
 						mustReview(t, appendIngestID(ledger, id))
 					}
@@ -93,10 +94,12 @@ func TestChannelWalkBoundariesAndResume(t *testing.T) {
 				for _, id := range got {
 					mustReview(t, appendIngestID(ledger, id))
 				}
-				mustReview(t, advanceIngestCursors(root, func(string) {}))
+				mustReview(t, r.advanceCursors())
 				if len(remaining) <= 50 {
-					if len(got) != 0 {
-						prior = got[0]
+					// Every listed id is processed now, so the cursor reaches
+					// the newest upload, including ids earlier ticks finished.
+					if len(ids) != 0 {
+						prior = ids[0]
 					}
 					if final := mustRead(marker); final != prior {
 						t.Fatalf("cursor = %q, want %q", final, prior)
@@ -132,6 +135,15 @@ func TestChannelWalkClearsRemovedInterruptedDiscoveries(t *testing.T) {
 			t.Fatalf("interrupted walk left stale %s: %v", suffix, err)
 		}
 	}
+}
+
+// lastWalk is the channel walk discoverChannel just recorded, or the zero
+// walk when it queued nothing.
+func lastWalk(r *ingestRun) channelFeed {
+	if len(r.feeds) == 0 {
+		return channelFeed{}
+	}
+	return r.feeds[len(r.feeds)-1]
 }
 
 func mustReview(t *testing.T, err error) {
@@ -185,17 +197,16 @@ func TestChannelWalkLimitDoesNotSkipUnseenVideos(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".processed"), []byte(ledger.String()), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := advanceIngestCursors(root, func(string) {}); err != nil {
+	if err := r.advanceCursors(); err != nil {
 		t.Fatal(err)
 	}
 	var second bytes.Buffer
-	r.stderr = &second
+	r = &ingestRun{root: root, state: root, timeout: "timeout", logFile: log, stderr: &second}
 	if err := r.discoverChannel(marker, "limitchan", "https://www.youtube.com/@limitchan/videos", processed, map[string]bool{}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(marker + ".discovered")
-	if err != nil || !strings.Contains(string(got), ids[50]) {
-		t.Fatalf("lost %s; cursor=%s discovered=%q\n%s", ids[50], mustRead(marker), got, second.String())
+	if got := lastWalk(r).ids; !slices.Contains(got, ids[50]) {
+		t.Fatalf("lost %s; cursor=%s queued=%q\n%s", ids[50], mustRead(marker), got, second.String())
 	}
 }
 
@@ -238,14 +249,11 @@ func TestChannelWalkLimitIgnoresProcessedLines(t *testing.T) {
 	if err := r.discoverChannel(marker, "seenchan", "https://www.youtube.com/@seenchan/videos", processed, map[string]bool{}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := os.ReadFile(marker + ".discovered")
-	if err != nil {
-		t.Fatalf("unseen id not queued: %v", err)
+	walk := lastWalk(r)
+	if !slices.Contains(walk.ids, unseen) {
+		t.Fatalf("processed lines consumed the walk; queued=%q", walk.ids)
 	}
-	if !strings.Contains(string(got), unseen) {
-		t.Fatalf("processed lines consumed the walk; discovered=%s", got)
-	}
-	if _, err := os.Stat(marker + ".discovered.partial"); err == nil {
+	if !walk.complete {
 		t.Fatal("walk reached the cursor but pinned it")
 	}
 }
@@ -772,5 +780,120 @@ func TestDryRunChannelOrderMatchesDiscoveredFileOrder(t *testing.T) {
 	code := runIngestPipeline([]string{"--dry-run", "--download", "https://example.test/playlist?list=TEST"}, &stdout, &stderr)
 	if want := "# download\nNEWBBBBBBBB\nNEWAAAAAAAA\n"; code != 0 || !strings.HasPrefix(stdout.String(), want) {
 		t.Fatalf("exit = %d, queue = %q, want prefix %q\n%s", code, &stdout, want, &stderr)
+	}
+}
+
+// A truncated walk must never let the cursor pass ids it did not list, even
+// with an analyze tick ending beside it and state left by an older binary
+// (D7 in the 2026-11-22 queue/cursor analysis: the analyze job's advance
+// deleted the download walk's fresh .partial marker between two syscalls).
+func TestTruncatedWalkBesideAnalyzeTickKeepsCursor(t *testing.T) {
+	const (
+		cursor = "CURSOR00001"
+		newest = "NEWEST00004"
+		next   = "NEXT0000003"
+		beyond = "BEYOND00001" // past the walk limit: never listed
+	)
+	var fillers []string
+	for n := range channelWalkLimit {
+		fillers = append(fillers, fmt.Sprintf("FILL%07d", n))
+	}
+	bin := t.TempDir()
+	writeFakeTimeout(t, bin)
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	for attempt := range 50 {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".channels")
+		mustReview(t, os.Mkdir(dir, 0o755))
+		marker := filepath.Join(dir, "race")
+		feed := filepath.Join(root, "feed")
+		lines := []string{newest + "\tNA", next + "\tNA"}
+		for _, id := range fillers {
+			lines = append(lines, id+"\tNA")
+		}
+		lines = append(lines, beyond+"\tNA", cursor+"\tNA")
+		mustReview(t, os.WriteFile(feed, []byte(strings.Join(lines, "\n")+"\n"), 0o644))
+		writeFake(t, bin, "yt-dlp", "#!/bin/sh\ncat "+shellQuote(feed)+"\n")
+		mustReview(t, os.WriteFile(marker, []byte(cursor+"\n"), 0o644))
+		mustReview(t, os.WriteFile(marker+".discovered", []byte(newest+"\n"), 0o644))
+		mustReview(t, os.WriteFile(marker+".discovered.partial", nil, 0o644))
+		live := append([]string{cursor, newest, next}, fillers[:channelWalkLimit-1]...)
+		mustReview(t, os.WriteFile(filepath.Join(root, ".processed"), []byte(strings.Join(live, "\n")+"\n"), 0o644))
+		snapshot := map[string]bool{cursor: true, newest: true}
+		log, err := os.Create(filepath.Join(root, "log"))
+		mustReview(t, err)
+		download := &ingestRun{root: root, state: root, stage: downloadStage, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{}}
+		analyze := &ingestRun{root: root, state: root, stage: analyzeStage, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{}}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := download.discoverChannel(marker, "race", "https://example.test/feed", snapshot, map[string]bool{}); err != nil {
+				t.Error(err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := analyze.advanceCursors(); err != nil {
+				t.Error(err)
+			}
+		}()
+		wg.Wait()
+		mustReview(t, download.advanceCursors())
+		log.Close()
+		if got := mustRead(marker); got != cursor {
+			t.Fatalf("attempt %d: cursor moved to %s past unlisted %s", attempt, got, beyond)
+		}
+	}
+}
+
+// A cursor video that leaves the feed must not turn the walk into a backfill
+// of the channel's history, however long it is: the channel re-bootstraps
+// from its newest upload (D2 in the 2026-11-22 queue/cursor analysis).
+func TestChannelWalkVanishedCursor(t *testing.T) {
+	for _, history := range []int{3, channelWalkLimit + 11, channelWalkLimit + channelScanLimit + 10} {
+		t.Run(fmt.Sprint(history), func(t *testing.T) {
+			root := t.TempDir()
+			bin := t.TempDir()
+			feed := filepath.Join(root, "feed")
+			lines := []string{"NEWEST00001\tNA"}
+			for n := range history {
+				lines = append(lines, fmt.Sprintf("OLD%08d\tNA", n))
+			}
+			mustReview(t, os.WriteFile(feed, []byte(strings.Join(lines, "\n")+"\n"), 0o644))
+			writeFake(t, bin, "yt-dlp", "#!/bin/sh\ncat "+shellQuote(feed)+"\n")
+			writeFakeTimeout(t, bin)
+			t.Setenv("PATH", bin+":/usr/bin:/bin")
+			marker := filepath.Join(root, "gone")
+			mustReview(t, os.WriteFile(marker, []byte("CURSOR00001\n"), 0o644))
+			log, err := os.Create(filepath.Join(root, "log"))
+			mustReview(t, err)
+			defer log.Close()
+			r := &ingestRun{root: root, state: root, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{}}
+			mustReview(t, r.discoverChannel(marker, "gone", "https://example.test/feed", map[string]bool{"CURSOR00001": true}, map[string]bool{}))
+			if walk := lastWalk(r); !slices.Equal(walk.ids, []string{"NEWEST00001"}) {
+				t.Fatalf("queued %d ids %v, want only the newest", len(walk.ids), walk.ids[:min(3, len(walk.ids))])
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("vanished cursor kept: %v", err)
+			}
+			// Only the scan-limit case is ambiguous enough to report.
+			if wantIssue := history > channelWalkLimit+channelScanLimit; (len(r.issues) > 0) != wantIssue {
+				t.Fatalf("issues = %q, want issue %v", r.issues, wantIssue)
+			}
+			mustReview(t, appendIngestID(filepath.Join(root, ".processed"), "NEWEST00001"))
+			mustReview(t, r.advanceCursors())
+			if got := mustRead(marker); got != "NEWEST00001" {
+				t.Fatalf("cursor = %q after the newest landed", got)
+			}
+			// Re-bootstrap is a transition, including the ambiguous scan-limit
+			// case: the next tick must not repeat the issue or queue history.
+			next := &ingestRun{root: root, state: root, timeout: "timeout", logFile: log, stderr: &bytes.Buffer{}}
+			mustReview(t, next.discoverChannel(marker, "gone", "https://example.test/feed",
+				map[string]bool{"CURSOR00001": true, "NEWEST00001": true}, map[string]bool{}))
+			if len(next.issues) != 0 || len(lastWalk(next).ids) != 0 || mustRead(marker) != "NEWEST00001" {
+				t.Fatalf("repeated re-bootstrap: issues=%q queued=%q cursor=%q", next.issues, lastWalk(next).ids, mustRead(marker))
+			}
+		})
 	}
 }

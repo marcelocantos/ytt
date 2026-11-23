@@ -235,7 +235,9 @@ wholesale on every upgrade, so config stored there disappears silently.
 
 On first sight of a channel, the latest video is ingested and recorded
 as a cursor — no backfill of older uploads. Subsequent runs walk newer
-videos until the cursor is hit. With no channels file at all, ingest
+videos until the cursor is hit. If the cursor video leaves the channel
+(deleted, privated, members-only), the channel starts over from its
+newest upload, again without backfill. With no channels file at all, ingest
 runs in playlist-only mode.
 
 If a channels file goes missing while `.channels/<handle>` cursors still

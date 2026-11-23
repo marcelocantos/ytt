@@ -15,7 +15,7 @@ load lib
 
     # Assert: orphan log fired, video re-ingested cleanly.
     [ "$status" -eq 0 ]
-    [[ "$output" == *"orphan dirs from failed prior runs (queued for retry): VID100-----"* ]]
+    [[ "$output" == *"orphan dirs from failed prior runs (queued for retry): VID100-----"* ]] || false
     grep -Fxq -- "VID100-----" "$ROOT/.processed"
     [ -f "$ROOT/VID100-----/mock-synopsis-VID100-----.md" ]
 }
@@ -29,7 +29,7 @@ load lib
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" != *"orphan dirs from failed prior runs"* ]]
+    [[ "$output" != *"orphan dirs from failed prior runs"* ]] || false
     [ -d "$ROOT/VID101-----" ]
 }
 
@@ -40,11 +40,11 @@ load lib
 
     run_ingest --dry-run
 
-    [[ "$output" == *"orphan dirs from failed prior runs (queued for retry): VID102-----"* ]]
+    [[ "$output" == *"orphan dirs from failed prior runs (queued for retry): VID102-----"* ]] || false
     [ -f "$ROOT/VID102-----/meta.json" ]
     # Not ingested and not marked processed — a dry run only reports.
     [ ! -f "$ROOT/VID102-----/mock-synopsis-VID102-----.md" ]
-    ! grep -Fxq -- "VID102-----" "$ROOT/.processed"
+    ! grep -Fxq -- "VID102-----" "$ROOT/.processed" || false
 }
 
 @test "dry-run interleaves sources by rank after orphan recovery" {
@@ -95,7 +95,7 @@ SCRIPT
     [ "$output" = 'help from bundled Bash' ]
 }
 
-@test "stale cursor (not in .processed): walk proceeds past it; videos recovered" {
+@test "stale cursor (not in .processed): channel re-bootstraps from the newest upload" {
     channels_with "@stalechan"
     set_channel stalechan VIDA------- VIDB------- VIDC------- VIDD-------
     # Cursor points at VIDB------- but VIDB------- isn't in .processed — speculative leftover.
@@ -104,12 +104,71 @@ SCRIPT
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"cursor VIDB------- not in .processed; treating as stale"* ]]
-    # All four feed entries should be queued (none in .processed yet).
+    [[ "$output" == *"cursor VIDB------- not in .processed; treating as stale and re-bootstrapping"* ]] || false
+    # Walking past an untrusted cursor would backfill the whole channel.
     grep -Fxq -- "VIDA-------" "$ROOT/.processed"
-    grep -Fxq -- "VIDB-------" "$ROOT/.processed"
-    grep -Fxq -- "VIDC-------" "$ROOT/.processed"
-    grep -Fxq -- "VIDD-------" "$ROOT/.processed"
+    ! grep -Fxq -- "VIDC-------" "$ROOT/.processed" || false
+    ! grep -Fxq -- "VIDD-------" "$ROOT/.processed" || false
+    [ "$(cat "$ROOT/.channels/stalechan")" = VIDA------- ]
+}
+
+# A creator deleting, privating or members-locking the cursor video must not
+# make the walk run to the end of the channel and ingest its history.
+@test "a cursor video that leaves the feed does not backfill the channel" {
+    channels_with "@gone"
+    # Original feed: NEW1 CUR OLD1 OLD2 OLD3; CUR has since been deleted.
+    set_channel gone NEW1------- OLD1------- OLD2------- OLD3-------
+    mark_processed CUR--------
+    set_cursor gone CUR--------
+
+    run_ingest
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"cursor CUR-------- is no longer in the feed"* ]] || false
+    grep -Fxq NEW1------- "$ROOT/.processed"
+    ! grep -Fxq OLD1------- "$ROOT/.processed" || false
+    ! grep -Fxq OLD3------- "$ROOT/.processed" || false
+    [ "$(cat "$ROOT/.channels/gone")" = NEW1------- ]
+
+    # The next tick walks to the new cursor quietly.
+    run_ingest
+    [ "$status" -eq 0 ]
+    ! grep -Fxq OLD1------- "$ROOT/.processed" || false
+}
+
+# With more than the walk limit of older uploads below a vanished cursor the
+# walk used to be "truncated" on every tick, pinning the cursor while the
+# whole history was ingested a batch at a time.
+@test "a vanished cursor above a long history does not make every tick unhealthy" {
+    channels_with "@big"
+    ids="NEW1-------"
+    for n in $(seq -w 10 70); do ids="$ids OLD$n------"; done
+    set_channel big $ids
+    mark_processed CUR--------
+    set_cursor big CUR--------
+    export YOUTUBE_INGEST_DOWNLOAD_BATCH=4
+
+    run_ingest
+    [ "$status" -eq 0 ]
+    [ -z "$(reported | grep '^send problem')" ]
+    grep -Fxq NEW1------- "$ROOT/.processed"
+    ! grep -q '^OLD' "$ROOT/.processed" || false
+}
+
+# A busy channel (more new uploads than the walk limit, cursor still listed)
+# stays a truncated walk: the cursor pins and nothing is skipped.
+@test "more new uploads than the walk limit still pins the listed cursor" {
+    channels_with "@busy"
+    ids=""
+    for n in $(seq -w 10 70); do ids="$ids NEW$n------"; done
+    set_channel busy $ids PREV-------
+    mark_processed PREV-------
+    set_cursor busy PREV-------
+    export YOUTUBE_INGEST_DOWNLOAD_BATCH=4
+
+    run_ingest --download
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"feed walk stopped at 50 new videos"* ]] || false
+    [ "$(cat "$ROOT/.channels/busy")" = PREV------- ]
 }
 
 @test "trusted cursor (in .processed): walk stops at cursor" {
@@ -124,7 +183,7 @@ SCRIPT
     grep -Fxq -- "NEW1-------" "$ROOT/.processed"
     grep -Fxq -- "NEW2-------" "$ROOT/.processed"
     # OLD2------- sits below the cursor and must NOT be picked up.
-    ! grep -Fxq -- "OLD2-------" "$ROOT/.processed"
+    ! grep -Fxq -- "OLD2-------" "$ROOT/.processed" || false
 }
 
 @test "deferred cursor advance: cursor stays put when oldest discovery fails" {
@@ -141,10 +200,10 @@ SCRIPT
 
     [ "$status" -eq 1 ]
     grep -Fxq -- "NEW--------" "$ROOT/.processed"
-    ! grep -Fxq -- "OLD--------" "$ROOT/.processed"
+    ! grep -Fxq -- "OLD--------" "$ROOT/.processed" || false
     # Cursor unchanged: still PREV-------. OLD-------- will be retried next run.
     [ "$(cat "$ROOT/.channels/defchan")" = "PREV-------" ]
-    [[ "$output" == *"cursor unchanged"* ]]
+    [[ "$output" == *"cursor unchanged"* ]] || false
 }
 
 @test "deferred cursor advance: cursor moves to newest when all land" {
@@ -160,7 +219,7 @@ SCRIPT
     grep -Fxq -- "MIDDLE-----" "$ROOT/.processed"
     grep -Fxq -- "OLDEST-----" "$ROOT/.processed"
     [ "$(cat "$ROOT/.channels/allchan")" = "NEWEST-----" ]
-    [[ "$output" == *"cursor → NEWEST-----"* ]]
+    [[ "$output" == *"cursor → NEWEST-----"* ]] || false
 }
 
 @test "spend limit: backlog is deferred without an unhealthy or recovery alert" {
@@ -171,10 +230,10 @@ SCRIPT
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"deferred (synopsis providers at capacity"* ]]
-    [[ "$output" != *"UNHEALTHY"* ]]
+    [[ "$output" == *"deferred (synopsis providers at capacity"* ]] || false
+    [[ "$output" != *"UNHEALTHY"* ]] || false
     [ -z "$(reported)" ]
-    ! grep -Fxq -- "SPEND1-----" "$ROOT/.processed" 2>/dev/null
+    ! grep -Fxq -- "SPEND1-----" "$ROOT/.processed" 2>/dev/null || false
     # Marker is cleaned up by ingest.sh after detecting it.
     [ ! -f "$ROOT/.spend-limit" ]
 
@@ -182,8 +241,8 @@ SCRIPT
     # liveness stamp is old because capacity has prevented any landing.
     run_ingest --analyze
     [ "$status" -eq 0 ]
-    [[ "$output" == *"deferred (synopsis providers at capacity"* ]]
-    [[ "$output" != *"UNHEALTHY"* ]]
+    [[ "$output" == *"deferred (synopsis providers at capacity"* ]] || false
+    [[ "$output" != *"UNHEALTHY"* ]] || false
     [ -z "$(reported)" ]
 }
 
@@ -196,7 +255,7 @@ SCRIPT
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"run watchdog: analyze fan-out exceeded 1s"* ]]
+    [[ "$output" == *"run watchdog: analyze fan-out exceeded 1s"* ]] || false
 }
 
 @test "missing coreutils timeout aborts before discovery and worker dispatch" {
@@ -214,7 +273,7 @@ SCRIPT
     [ ! -e "$ROOT/VID200-----" ]
 
     PATH="$no_timeout:$MOCKS_DIR" run_ingest_one --download VID200-----
-    [[ "$status" -eq 1 && "$output" == *"install GNU coreutils (timeout or gtimeout)"* ]]
+    [[ "$status" -eq 1 && "$output" == *"install GNU coreutils (timeout or gtimeout)"* ]] || false
     [ ! -e "$ROOT/VID200-----" ]
 }
 
@@ -242,7 +301,7 @@ SCRIPT
     [ "$status" -eq 0 ]
     grep -Fxq -- "VID200-----" "$ROOT/.processed"
     [ -f "$ROOT/youtube-knowledge-base.md" ]
-    [[ "$output" == *"index refreshed"* ]]
+    [[ "$output" == *"index refreshed"* ]] || false
 }
 
 @test "build-index does NOT run when nothing was ingested" {
@@ -253,7 +312,7 @@ SCRIPT
 
     [ "$status" -eq 0 ]
     [ ! -f "$ROOT/youtube-knowledge-base.md" ]
-    [[ "$output" != *"index refreshed"* ]]
+    [[ "$output" != *"index refreshed"* ]] || false
 }
 
 @test "bootstrap: latest already in .processed adopts cursor without ingesting" {
@@ -264,7 +323,7 @@ SCRIPT
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"bootstrapped, cursor=ALREADY---- (already processed)"* ]]
+    [[ "$output" == *"bootstrapped, cursor=ALREADY---- (already processed)"* ]] || false
     [ "$(cat "$ROOT/.channels/bootchan")" = "ALREADY----" ]
 }
 
@@ -287,7 +346,7 @@ SCRIPT
     run_ingest
 
     [ "$status" -eq 1 ]
-    ! grep -Fxq -- "BROKEN-----" "$ROOT/.processed" 2>/dev/null
+    ! grep -Fxq -- "BROKEN-----" "$ROOT/.processed" 2>/dev/null || false
     [ ! -f "$ROOT/.channels/failchan" ]
 }
 
@@ -306,7 +365,7 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"does not implement build-index"* ]]
+    [[ "$output" == *"does not implement build-index"* ]] || false
     [ ! -e "$ROOT/NOINDEX----" ]
 }
 
@@ -324,7 +383,7 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"does not implement synopsis"* ]]
+    [[ "$output" == *"does not implement synopsis"* ]] || false
     [ ! -e "$ROOT/NOSYN------" ]
 }
 
@@ -332,7 +391,7 @@ EOF
     run_ingest --help
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"Usage: ingest.sh"* ]]
+    [[ "$output" == *"Usage: ingest.sh"* ]] || false
     [ ! -s "$ROOT/.processed" ]
 }
 
@@ -340,7 +399,7 @@ EOF
     run_ingest --frobnicate
 
     [ "$status" -eq 2 ]
-    [[ "$output" == *"playlist must be an http(s) URL"* ]]
+    [[ "$output" == *"playlist must be an http(s) URL"* ]] || false
 }
 
 @test "network gate: unreachable network gives up loudly instead of running blind" {
@@ -351,8 +410,8 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"network still unreachable"* ]]
-    ! grep -Fxq -- "VID300-----" "$ROOT/.processed" 2>/dev/null
+    [[ "$output" == *"network still unreachable"* ]] || false
+    ! grep -Fxq -- "VID300-----" "$ROOT/.processed" 2>/dev/null || false
 }
 
 @test "network gate: run proceeds once connectivity returns" {
@@ -363,7 +422,7 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"network up after"* ]]
+    [[ "$output" == *"network up after"* ]] || false
     grep -Fxq -- "VID301-----" "$ROOT/.processed"
 }
 
@@ -373,8 +432,8 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"playlist enumeration FAILED"* ]]
-    [[ "$output" == *"discovery source(s) FAILED; results incomplete"* ]]
+    [[ "$output" == *"playlist enumeration FAILED"* ]] || false
+    [[ "$output" == *"discovery source(s) FAILED; results incomplete"* ]] || false
 }
 
 @test "channel bootstrap fetch failure skips the channel, not the run" {
@@ -389,7 +448,7 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"channel @deadchan: feed fetch FAILED"* ]]
+    [[ "$output" == *"channel @deadchan: feed fetch FAILED"* ]] || false
     grep -Fxq -- "LIVE1------" "$ROOT/.processed"
     [ ! -f "$ROOT/.channels/deadchan" ]
 }
@@ -403,8 +462,8 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"channel @flakychan: feed fetch FAILED"* ]]
-    [[ "$output" != *"channel @flakychan: nothing new"* ]]
+    [[ "$output" == *"channel @flakychan: feed fetch FAILED"* ]] || false
+    [[ "$output" != *"channel @flakychan: nothing new"* ]] || false
     [ "$(cat "$ROOT/.channels/flakychan")" = "PREV-------" ]
 }
 
@@ -416,9 +475,9 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"dropping junk id from queue: Options:"* ]]
-    [[ "$output" == *"dropping junk id from queue: [OPTIONS]"* ]]
-    [[ "$output" == *"dropping junk id from queue: yt-dlp"* ]]
+    [[ "$output" == *"dropping junk id from queue: Options:"* ]] || false
+    [[ "$output" == *"dropping junk id from queue: [OPTIONS]"* ]] || false
+    [[ "$output" == *"dropping junk id from queue: yt-dlp"* ]] || false
     grep -Fxq -- "GOOD1------" "$ROOT/.processed"
     [ ! -d "$ROOT/Options:" ]
 }
@@ -427,7 +486,7 @@ EOF
     run_ingest_one "../escape"
 
     [ "$status" -eq 2 ]
-    [[ "$output" == *"invalid video id"* ]]
+    [[ "$output" == *"invalid video id"* ]] || false
     [ ! -e "$ROOT/../escape" ]
 }
 
@@ -444,20 +503,70 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"feed walk TRUNCATED"* ]]
+    [[ "$output" == *"feed walk TRUNCATED"* ]] || false
     grep -Fxq -- "TRNEW1-----" "$ROOT/.processed"
-    ! grep -Fxq -- "TRNEW2-----" "$ROOT/.processed"
+    ! grep -Fxq -- "TRNEW2-----" "$ROOT/.processed" || false
     [ "$(cat "$ROOT/.channels/truncchan")" = "PREV-------" ]
-    [[ "$output" == *"cursor unchanged (feed walk truncated"* ]]
+    [[ "$output" == *"cursor unchanged (feed walk truncated"* ]] || false
 
     # A healthy walk next run rediscovers the unseen video and only then
-    # advances the cursor.
+    # advances the cursor, to the newest upload now that both have landed.
     unset MOCK_YT_DLP_CHANNEL_TRUNCATE
     run_ingest
 
     [ "$status" -eq 0 ]
     grep -Fxq -- "TRNEW2-----" "$ROOT/.processed"
-    [ "$(cat "$ROOT/.channels/truncchan")" = "TRNEW2-----" ]
+    [ "$(cat "$ROOT/.channels/truncchan")" = "TRNEW1-----" ]
+}
+
+# The shipped schedule runs --download and --analyze as separate jobs. The
+# download tick fetches; the analyze tick processes after it ends. The
+# cursor must still advance, and only the download job's walk writes it.
+@test "split download/analyze ticks advance the channel cursor" {
+    channels_with "@split"
+    set_channel split NEW1------- PREV-------
+    mark_processed PREV-------
+    set_cursor split PREV-------
+
+    run_ingest --download
+    [ "$status" -eq 0 ]
+    run_ingest --analyze
+    [ "$status" -eq 0 ]
+    grep -Fxq NEW1------- "$ROOT/.processed"
+
+    set_channel split NEW2------- NEW1------- PREV-------
+    run_ingest --download
+    [ "$status" -eq 0 ]
+    [ "$(cat "$ROOT/.channels/split")" = NEW1------- ]
+    run_ingest --analyze
+    [ "$status" -eq 0 ]
+    grep -Fxq NEW2------- "$ROOT/.processed"
+
+    run_ingest --download
+    [ "$status" -eq 0 ]
+    [ "$(cat "$ROOT/.channels/split")" = NEW2------- ]
+}
+
+# An analyze tick runs beside the download job and must not touch channel
+# state: earlier versions let it consume and delete the download walk's
+# .discovered and .partial files, which could free the cursor to pass ids a
+# truncated walk never listed.
+@test "an analyze tick leaves channel cursor state untouched" {
+    channels_with "@pinned"
+    set_channel pinned NEW1------- PREV-------
+    mark_processed PREV-------
+    set_cursor pinned PREV-------
+    run_ingest_one --download NEW1-------
+    # Left by an older binary's truncated download walk.
+    printf 'NEW1-------\n' > "$ROOT/.channels/pinned.discovered"
+    : > "$ROOT/.channels/pinned.discovered.partial"
+    snapshot() { (cd "$ROOT/.channels" && for f in * .*; do [ -f "$f" ] && printf '%s:%s\n' "$f" "$(cat "$f")"; done; true); }
+    before="$(snapshot)"
+
+    run_ingest --analyze
+    [ "$status" -eq 0 ]
+    grep -Fxq NEW1------- "$ROOT/.processed"
+    [ "$(snapshot)" = "$before" ]
 }
 
 # --- the 2026-07-10 regression: config orphaned by pinning the install ------
@@ -474,11 +583,11 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"channels config MISSING"* ]]
-    [[ "$output" == *"the config was orphaned, not disabled"* ]]
-    [[ "$output" == *"natebjones"* ]]
-    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]]
-    [[ "$(reported)" == *"channels config MISSING"* ]]
+    [[ "$output" == *"channels config MISSING"* ]] || false
+    [[ "$output" == *"the config was orphaned, not disabled"* ]] || false
+    [[ "$output" == *"natebjones"* ]] || false
+    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]] || false
+    [[ "$(reported)" == *"channels config MISSING"* ]] || false
 }
 
 @test "no channels config and no cursors is a legitimate playlist-only setup (silent, exit 0)" {
@@ -490,9 +599,9 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"skipping channel ingest"* ]]
-    [[ "$output" != *"config was orphaned"* ]]
-    [[ "$(reported)" != *"send problem "* ]]
+    [[ "$output" == *"skipping channel ingest"* ]] || false
+    [[ "$output" != *"config was orphaned"* ]] || false
+    [[ "$(reported)" != *"send problem "* ]] || false
 }
 
 @test "channels config resolves from XDG config dir, not the install directory" {
@@ -503,7 +612,7 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"channel @xdgchan"* ]]
+    [[ "$output" == *"channel @xdgchan"* ]] || false
     grep -Fxq -- "XDGVID1----" "$ROOT/.processed"
 }
 
@@ -519,7 +628,7 @@ EOF
 
     [ "$status" -eq 0 ]
     grep -Fxq -- "EXPVID1----" "$ROOT/.processed"
-    ! grep -Fxq -- "XDGVID1----" "$ROOT/.processed"
+    ! grep -Fxq -- "XDGVID1----" "$ROOT/.processed" || false
 }
 
 @test "extra-id queue: pending IDs are ingested through the paced workers" {
@@ -530,7 +639,7 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"queue=$YOUTUBE_INGEST_QUEUE pending=2"* ]]
+    [[ "$output" == *"queue=$YOUTUBE_INGEST_QUEUE pending=2"* ]] || false
     grep -Fxq -- "QID100-----" "$ROOT/.processed"
     grep -Fxq -- "QID101-----" "$ROOT/.processed"
 }
@@ -544,7 +653,7 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"pending=1"* ]]
+    [[ "$output" == *"pending=1"* ]] || false
     grep -Fxq -- "QID201-----" "$ROOT/.processed"
 }
 
@@ -556,8 +665,8 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"dropping junk id from queue: not-an-id"* ]]
-    [[ "$output" == *"dropping junk id from queue: Options:"* ]]
+    [[ "$output" == *"dropping junk id from queue: not-an-id"* ]] || false
+    [[ "$output" == *"dropping junk id from queue: Options:"* ]] || false
     grep -Fxq -- "QID300-----" "$ROOT/.processed"
 }
 
@@ -586,9 +695,9 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"nothing ingested for 15 days"* ]]
-    [[ "$output" == *"reporting success while producing nothing"* ]]
-    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]]
+    [[ "$output" == *"nothing ingested for 15 days"* ]] || false
+    [[ "$output" == *"reporting success while producing nothing"* ]] || false
+    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]] || false
 }
 
 @test "staleness: quiet playlist-only setup never trips the check" {
@@ -600,8 +709,8 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" != *"nothing ingested for"* ]]
-    [[ "$(reported)" != *"send problem "* ]]
+    [[ "$output" != *"nothing ingested for"* ]] || false
+    [[ "$(reported)" != *"send problem "* ]] || false
 }
 
 @test "staleness: threshold is configurable and 0 disables it" {
@@ -615,7 +724,7 @@ EOF
     YOUTUBE_INGEST_STALE_DAYS=0 run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" != *"nothing ingested for"* ]]
+    [[ "$output" != *"nothing ingested for"* ]] || false
 }
 
 @test "staleness: a landed video refreshes the liveness stamp" {
@@ -640,8 +749,8 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$(reported)" == *"send ok ytt ingest healthy"* ]]
-    [[ "$(reported)" != *"send problem "* ]]
+    [[ "$(reported)" == *"send ok ytt ingest healthy"* ]] || false
+    [[ "$(reported)" != *"send problem "* ]] || false
 }
 
 @test "per-video ingest failures are alerted, not just logged" {
@@ -651,8 +760,8 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]]
-    [[ "$(reported)" == *"analyze(s) failed this tick and stay on disk"* ]]
+    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]] || false
+    [[ "$(reported)" == *"analyze(s) failed this tick and stay on disk"* ]] || false
 }
 
 @test "a ytt missing synopsis alerts before discovery" {
@@ -669,8 +778,8 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$(reported)" == *"send problem ytt ingest aborted before discovery"* ]]
-    [[ "$(reported)" == *"does not implement synopsis"* ]]
+    [[ "$(reported)" == *"send problem ytt ingest aborted before discovery"* ]] || false
+    [[ "$(reported)" == *"does not implement synopsis"* ]] || false
 }
 
 @test "network give-up alerts instead of dying into the log" {
@@ -681,8 +790,8 @@ EOF
     run_ingest
 
     [ "$status" -eq 1 ]
-    [[ "$(reported)" == *"send problem ytt ingest aborted before discovery"* ]]
-    [[ "$(reported)" == *"network still unreachable"* ]]
+    [[ "$(reported)" == *"send problem ytt ingest aborted before discovery"* ]] || false
+    [[ "$(reported)" == *"network still unreachable"* ]] || false
 }
 
 # --- dry run ---------------------------------------------------------------
@@ -696,8 +805,8 @@ EOF
 
     [ "$status" -eq 0 ]
     # Bootstrap takes only the channel's latest upload, so: 1 playlist + 1 channel.
-    [[ "$output" == *"dry run: 2 video(s) would be downloaded"* ]]
-    [[ "$output" == *"DRY1-------"* ]]
+    [[ "$output" == *"dry run: 2 video(s) would be downloaded"* ]] || false
+    [[ "$output" == *"DRY1-------"* ]] || false
     # Nothing ingested, nothing recorded, nobody paged.
     [ ! -s "$ROOT/.processed" ]
     [ ! -d "$ROOT/DRY1-------" ]
@@ -713,7 +822,7 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" != *"orphan dirs from failed prior runs"* ]]
+    [[ "$output" != *"orphan dirs from failed prior runs"* ]] || false
     grep -Fxq -- "PENDID-----" "$ROOT/.processed"
     [ -f "$ROOT/PENDID-----/mock-synopsis-PENDID-----.md" ]
 }
@@ -727,9 +836,9 @@ EOF
     [ -s "$ROOT/DLONLY-----/.transcript/transcript.json" ]
     [ -s "$ROOT/DLONLY-----/meta.json" ]
     [ ! -f "$ROOT/DLONLY-----/mock-synopsis-DLONLY-----.md" ]
-    ! grep -Fxq -- "DLONLY-----" "$ROOT/.processed" 2>/dev/null
-    [[ "$(reported)" == *"ytt-ingest-download-problem"* ]]
-    [[ "$(reported)" != *"ytt-ingest-analyze-"* ]]
+    ! grep -Fxq -- "DLONLY-----" "$ROOT/.processed" 2>/dev/null || false
+    [[ "$(reported)" == *"ytt-ingest-download-problem"* ]] || false
+    [[ "$(reported)" != *"ytt-ingest-analyze-"* ]] || false
 }
 
 @test "--analyze synopses on-disk downloads and skips YouTube discovery" {
@@ -744,8 +853,8 @@ EOF
     grep -Fxq -- "ANONLY-----" "$ROOT/.processed"
     [ -f "$ROOT/ANONLY-----/mock-synopsis-ANONLY-----.md" ]
     [ ! -d "$ROOT/SHOULDNT---" ]
-    [[ "$(reported)" == *"ytt-ingest-analyze-problem"* ]]
-    [[ "$(reported)" != *"ytt-ingest-download-"* ]]
+    [[ "$(reported)" == *"ytt-ingest-analyze-problem"* ]] || false
+    [[ "$(reported)" != *"ytt-ingest-download-"* ]] || false
 }
 
 @test "analyze with REQUIRE_DAEMON dies when claudia broker is down" {
@@ -758,7 +867,7 @@ EOF
     run_ingest --analyze
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"claudia broker is not listening"* ]]
+    [[ "$output" == *"claudia broker is not listening"* ]] || false
     [ ! -f "$ROOT/DAEMON-----/mock-synopsis-DAEMON-----.md" ]
 }
 
@@ -786,12 +895,12 @@ EOF
     [ "$status" -eq 0 ]
     grep -Fxq -- "FAILID-----" "$ROOT/.download-failed"
     [ -s "$ROOT/GOODID-----/.transcript/transcript.json" ]
-    [[ "$output" != *"UNHEALTHY"* ]]
+    [[ "$output" != *"UNHEALTHY"* ]] || false
 
     run_ingest --download
     [ "$status" -eq 0 ]
-    [[ "$output" != *"[FAILID-----] download start"* ]]
-    [[ "$output" != *"UNHEALTHY"* ]]
+    [[ "$output" != *"[FAILID-----] download start"* ]] || false
+    [[ "$output" != *"UNHEALTHY"* ]] || false
 }
 
 @test "transient ytt failures are not recorded and are retried next tick" {
@@ -801,12 +910,12 @@ EOF
 
     run_ingest --download
     [ "$status" -eq 0 ]
-    ! grep -Fxq -- "FAILID-----" "$ROOT/.download-failed" 2>/dev/null
+    ! grep -Fxq -- "FAILID-----" "$ROOT/.download-failed" 2>/dev/null || false
     [ -s "$ROOT/GOODID-----/.transcript/transcript.json" ]
-    [[ "$output" != *"UNHEALTHY"* ]]
-    [[ "$output" == *"video trouble, not pipeline unhealthy"* ]]
-    [[ "$(reported)" == *"send ok ytt ingest healthy"* ]]
-    [[ "$(reported)" != *"send problem "* ]]
+    [[ "$output" != *"UNHEALTHY"* ]] || false
+    [[ "$output" == *"video trouble, not pipeline unhealthy"* ]] || false
+    [[ "$(reported)" == *"send ok ytt ingest healthy"* ]] || false
+    [[ "$(reported)" != *"send problem "* ]] || false
 
     # A retry tick that only contains the sticky ID has no successful
     # neighbour — that is the lone-miss case. Keep a new success in the
@@ -814,10 +923,10 @@ EOF
     set_playlist "FAILID----- GOODID----- NEXTGOOD---"
     run_ingest --download
     [ "$status" -eq 0 ]
-    [[ "$output" != *"UNHEALTHY"* ]]
-    [[ "$output" == *"video trouble, not pipeline unhealthy"* ]]
+    [[ "$output" != *"UNHEALTHY"* ]] || false
+    [[ "$output" == *"video trouble, not pipeline unhealthy"* ]] || false
     [ -s "$ROOT/NEXTGOOD---/.transcript/transcript.json" ]
-    ! grep -Fxq -- "FAILID-----" "$ROOT/.download-failed" 2>/dev/null
+    ! grep -Fxq -- "FAILID-----" "$ROOT/.download-failed" 2>/dev/null || false
     # Worker lines go to $ROOT/.ingest.log, not ingest.sh stdout.
     [ "$(grep -c '\[FAILID-----\] download start' "$ROOT/.ingest.log")" -ge 2 ]
 }
@@ -828,9 +937,9 @@ EOF
 
     run_ingest --download
     [ "$status" -ne 0 ]
-    [[ "$output" == *"UNHEALTHY"* ]]
-    [[ "$output" == *"failed this tick and stay pending"* ]]
-    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]]
+    [[ "$output" == *"UNHEALTHY"* ]] || false
+    [[ "$output" == *"failed this tick and stay pending"* ]] || false
+    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]] || false
 }
 
 @test "download misses that outnumber successes are pipeline unhealthy" {
@@ -840,9 +949,9 @@ EOF
     run_ingest --download
     [ "$status" -ne 0 ]
     [ -s "$ROOT/GOODID-----/.transcript/transcript.json" ]
-    [[ "$output" == *"UNHEALTHY"* ]]
-    [[ "$output" == *"2 of 3 download(s) failed this tick and stay pending"* ]]
-    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]]
+    [[ "$output" == *"UNHEALTHY"* ]] || false
+    [[ "$output" == *"2 of 3 download(s) failed this tick and stay pending"* ]] || false
+    [[ "$(reported)" == *"send problem ytt ingest unhealthy"* ]] || false
 }
 
 @test "playlist members-only ids are skipped at discovery, not downloaded" {
@@ -852,14 +961,14 @@ EOF
     run_ingest
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"skipping subscriber_only MEM1------- at discovery"* ]]
+    [[ "$output" == *"skipping subscriber_only MEM1------- at discovery"* ]] || false
     grep -Fxq -- "MEM1-------" "$ROOT/.download-failed"
     grep -Fxq -- "PUB1-------" "$ROOT/.processed"
     grep -Fxq -- "PUB2-------" "$ROOT/.processed"
-    ! grep -Fxq -- "MEM1-------" "$ROOT/.processed"
+    ! grep -Fxq -- "MEM1-------" "$ROOT/.processed" || false
     [ ! -d "$ROOT/MEM1-------" ]
-    [[ "$output" != *"UNHEALTHY"* ]]
-    [[ "$output" != *"[MEM1-------] download start"* ]]
+    [[ "$output" != *"UNHEALTHY"* ]] || false
+    [[ "$output" != *"[MEM1-------] download start"* ]] || false
 }
 
 @test "channel feed members-only ids are skipped; cursor still advances over public" {
@@ -874,11 +983,11 @@ EOF
     [ "$status" -eq 0 ]
     grep -Fxq -- "MEM2-------" "$ROOT/.download-failed"
     grep -Fxq -- "NEW1-------" "$ROOT/.processed"
-    ! grep -Fxq -- "MEM2-------" "$ROOT/.processed"
+    ! grep -Fxq -- "MEM2-------" "$ROOT/.processed" || false
     [ ! -d "$ROOT/MEM2-------" ]
     [ "$(cat "$ROOT/.channels/memchan")" = "NEW1-------" ]
-    [[ "$output" != *"[MEM2-------] download start"* ]]
-    [[ "$output" != *"UNHEALTHY"* ]]
+    [[ "$output" != *"[MEM2-------] download start"* ]] || false
+    [[ "$output" != *"UNHEALTHY"* ]] || false
 }
 
 @test "channel bootstrap whose latest upload is members-only starts at the newest public" {
@@ -892,7 +1001,7 @@ EOF
     grep -Fxq -- "MEM2-------" "$ROOT/.download-failed"
     grep -Fxq -- "BOOT1------" "$ROOT/.processed"
     [ "$(cat "$ROOT/.channels/newmem")" = "BOOT1------" ]
-    [[ "$output" != *"[MEM2-------] download start"* ]]
+    [[ "$output" != *"[MEM2-------] download start"* ]] || false
 }
 
 @test "--analyze does not wipe a fresh incomplete download dir" {
@@ -913,8 +1022,8 @@ EOF
 
     [ "$status" -eq 0 ]
     [ -s "$ROOT/-Gj0-EIyx6g/.transcript/transcript.json" ]
-    [[ "$output" != *"unknown flag"* ]]
-    [[ "$output" != *"UNHEALTHY"* ]]
+    [[ "$output" != *"unknown flag"* ]] || false
+    [[ "$output" != *"UNHEALTHY"* ]] || false
 }
 
 @test "download batch remainder is not reported as a failure" {
@@ -924,8 +1033,8 @@ EOF
     run_ingest --download
 
     [ "$status" -eq 0 ]
-    [[ "$output" == *"download batch cap: taking 1 of 3 pending fetches"* ]]
-    [[ "$output" != *"UNHEALTHY"* ]]
+    [[ "$output" == *"download batch cap: taking 1 of 3 pending fetches"* ]] || false
+    [[ "$output" != *"UNHEALTHY"* ]] || false
     # Exactly one of the three was fetched this tick.
     n=0
     for id in BAT1------- BAT2------- BAT3-------; do
@@ -943,7 +1052,7 @@ EOF
     run_ingest --dry-run
 
     [ "$status" -eq 1 ]
-    [[ "$output" == *"channels config MISSING"* ]]
-    [[ "$output" == *"dry run: would report [problem]"* ]]
+    [[ "$output" == *"channels config MISSING"* ]] || false
+    [[ "$output" == *"dry run: would report [problem]"* ]] || false
     [ -z "$(reported)" ]
 }

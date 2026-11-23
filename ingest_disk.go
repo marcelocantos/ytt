@@ -69,53 +69,31 @@ func writeIngestFile(path string, data []byte) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-// Advances only over the contiguous oldest-first prefix that landed.
-func advanceIngestCursors(root string, report func(string)) error {
-	dir := filepath.Join(root, ".channels")
-	entries, err := os.ReadDir(dir)
+// advanceCursors moves each cursor this run walked over the contiguous
+// oldest-first prefix that has landed since the walk. Only the run that
+// walked a channel calls this, with its own in-memory walk.
+func (r *ingestRun) advanceCursors() error {
+	if len(r.feeds) == 0 {
+		return nil
+	}
+	processed, err := readIngestSet(filepath.Join(r.root, ".processed"))
 	if err != nil {
 		return err
 	}
-	processed, err := readIngestSet(filepath.Join(root, ".processed"))
+	rejected, err := readIngestSet(filepath.Join(r.root, ".download-failed"))
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".discovered") {
-			continue
-		}
-		handle := strings.TrimSuffix(name, ".discovered")
-		discovered := filepath.Join(dir, name)
-		partial := discovered + ".partial"
-		truncated := isRegularFile(partial)
-		if truncated {
-			report(fmt.Sprintf("channel @%s: cursor unchanged (feed walk truncated; full re-walk next run)", handle))
-		} else {
-			ids, err := readIngestLines(discovered)
-			if err != nil {
-				return err
-			}
-			cursor := ""
-			for i := len(ids) - 1; i >= 0 && processed[ids[i]]; i-- {
-				cursor = ids[i]
-			}
-			if cursor == "" {
-				report(fmt.Sprintf("channel @%s: cursor unchanged (no discovered ingests landed)", handle))
-			} else {
-				if err := writeIngestFile(filepath.Join(dir, handle), []byte(cursor+"\n")); err != nil {
-					return err
-				}
-				report(fmt.Sprintf("channel @%s: cursor → %s", handle, cursor))
-			}
-		}
-		if err := os.Remove(discovered); err != nil {
+	for i := range r.feeds {
+		walk := &r.feeds[i]
+		prior := walk.cursor
+		if err := r.moveCursor(walk, processed, rejected); err != nil {
 			return err
 		}
-		if truncated {
-			if err := os.Remove(partial); err != nil {
-				return err
-			}
+		if !walk.complete {
+			r.log("channel @%s: cursor unchanged (feed walk truncated; full re-walk next run)", walk.handle)
+		} else if walk.cursor == prior {
+			r.log("channel @%s: cursor unchanged (no discovered ingests landed)", walk.handle)
 		}
 	}
 	return nil

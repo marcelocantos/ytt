@@ -73,7 +73,7 @@ Body."
         "$ROOT/youtube-knowledge-base.md"
     grep -Fq '| 10x productivity.<br>⚠️ Founder pitch. 👎 The 10x claim is contradicted by METR. |' \
         "$ROOT/youtube-knowledge-base.md"
-    ! grep -Fq '<br>👎 ⚠️' "$ROOT/youtube-knowledge-base.md"
+    ! grep -Fq '<br>👎 ⚠️' "$ROOT/youtube-knowledge-base.md" || false
 }
 
 @test "legacy entry without TL;DR falls back to first synopsis sentence" {
@@ -85,7 +85,7 @@ The first sentence stands in. A second one is dropped."
     run_build
     [ "$status" -eq 0 ]
     grep -Fq "The first sentence stands in." "$ROOT/youtube-knowledge-base.md"
-    ! grep -Fq "A second one is dropped" "$ROOT/youtube-knowledge-base.md"
+    ! grep -Fq "A second one is dropped" "$ROOT/youtube-knowledge-base.md" || false
 }
 
 @test "pipes in title and TL;DR are escaped so the table survives" {
@@ -136,7 +136,7 @@ x."
     run_build
     [ "$status" -eq 0 ]
     grep -Fq 'this weeks upload.' "$ROOT/youtube-knowledge-base.md"
-    ! grep -Fq 'ancient catalog row.' "$ROOT/youtube-knowledge-base.md"
+    ! grep -Fq 'ancient catalog row.' "$ROOT/youtube-knowledge-base.md" || false
     grep -Fq '1 of 2 ingested synopses' "$ROOT/youtube-knowledge-base.md"
     grep -Fq 'last 7 days' "$ROOT/youtube-knowledge-base.md"
 }

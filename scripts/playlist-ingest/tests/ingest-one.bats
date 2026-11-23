@@ -20,7 +20,7 @@ load lib
     [ -f "$ROOT/.spend-limit" ]
     [ -s "$ROOT/VID006-----/.transcript/transcript.json" ]
     [ -s "$ROOT/VID006-----/meta.json" ]
-    ! grep -Fxq -- "VID006-----" "$ROOT/.processed" 2>/dev/null
+    ! grep -Fxq -- "VID006-----" "$ROOT/.processed" 2>/dev/null || false
 }
 
 @test "ingest-one: generic ytt failure removes the dir, does not ledger" {
@@ -28,8 +28,8 @@ load lib
 
     [ "$status" -ne 0 ]
     [ ! -e "$ROOT/VID002-----" ]
-    ! grep -Fxq -- "VID002-----" "$ROOT/.processed" 2>/dev/null
-    ! grep -Fxq -- "VID002-----" "$ROOT/.download-failed" 2>/dev/null
+    ! grep -Fxq -- "VID002-----" "$ROOT/.processed" 2>/dev/null || false
+    ! grep -Fxq -- "VID002-----" "$ROOT/.download-failed" 2>/dev/null || false
 }
 
 @test "ingest-one: no-transcript is recorded as undownloadable" {
@@ -45,7 +45,7 @@ load lib
 
     [ "$status" -ne 0 ]
     [ ! -e "$ROOT/VIDIO0-----" ]
-    ! grep -Fxq -- "VIDIO0-----" "$ROOT/.download-failed" 2>/dev/null
+    ! grep -Fxq -- "VIDIO0-----" "$ROOT/.download-failed" 2>/dev/null || false
 }
 
 @test "ingest-one: meta-fetch failure (pipefail) removes the dir, does not ledger" {
@@ -53,8 +53,8 @@ load lib
 
     [ "$status" -ne 0 ]
     [ ! -e "$ROOT/VID003-----" ]
-    ! grep -Fxq -- "VID003-----" "$ROOT/.processed" 2>/dev/null
-    ! grep -Fxq -- "VID003-----" "$ROOT/.download-failed" 2>/dev/null
+    ! grep -Fxq -- "VID003-----" "$ROOT/.processed" 2>/dev/null || false
+    ! grep -Fxq -- "VID003-----" "$ROOT/.download-failed" 2>/dev/null || false
 }
 
 @test "ingest-one: synopsis failure keeps the download" {
@@ -63,7 +63,7 @@ load lib
     [ "$status" -ne 0 ]
     [ -s "$ROOT/VID004-----/.transcript/transcript.json" ]
     [ -s "$ROOT/VID004-----/meta.json" ]
-    ! grep -Fxq -- "VID004-----" "$ROOT/.processed" 2>/dev/null
+    ! grep -Fxq -- "VID004-----" "$ROOT/.processed" 2>/dev/null || false
 }
 
 @test "ingest-one: synopsis exits 0 but writes nothing — download kept" {
@@ -72,7 +72,7 @@ load lib
     [ "$status" -ne 0 ]
     [ -s "$ROOT/VID005-----/.transcript/transcript.json" ]
     [ -s "$ROOT/VID005-----/meta.json" ]
-    ! grep -Fxq -- "VID005-----" "$ROOT/.processed" 2>/dev/null
+    ! grep -Fxq -- "VID005-----" "$ROOT/.processed" 2>/dev/null || false
 }
 
 @test "ingest-one --download accepts an id that starts with a dash" {
@@ -90,7 +90,7 @@ load lib
     run_ingest_one --download -Gj0-EIyx6g
 
     [ "$status" -eq 0 ]
-    [[ "$output" != *"unknown flag"* ]]
+    [[ "$output" != *"unknown flag"* ]] || false
     [ -s "$ROOT/-Gj0-EIyx6g/.transcript/transcript.json" ]
     [ -s "$ROOT/-Gj0-EIyx6g/meta.json" ]
 }
@@ -102,7 +102,7 @@ load lib
     [ -s "$ROOT/VID007-----/.transcript/transcript.json" ]
     [ -s "$ROOT/VID007-----/meta.json" ]
     [ ! -f "$ROOT/VID007-----/mock-synopsis-VID007-----.md" ]
-    ! grep -Fxq -- "VID007-----" "$ROOT/.processed" 2>/dev/null
+    ! grep -Fxq -- "VID007-----" "$ROOT/.processed" 2>/dev/null || false
 }
 
 @test "ingest-one --analyze synopses an already-downloaded video" {
@@ -121,5 +121,5 @@ load lib
 
     [ "$status" -ne 0 ]
     [ ! -e "$ROOT/VID009-----" ]
-    ! grep -Fxq -- "VID009-----" "$ROOT/.processed" 2>/dev/null
+    ! grep -Fxq -- "VID009-----" "$ROOT/.processed" 2>/dev/null || false
 }
