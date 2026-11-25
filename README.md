@@ -208,11 +208,12 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.marcelocantos.youtub
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.marcelocantos.youtube-analyze.plist
 ```
 
-Both pin the `ytt` binary and write logs to
-`~/.local/var/log/youtube-ingest/` (not into the content tree). Edit the
-playlist URL and paths in the download plist first; they are
-machine-specific. A tick that fires while the machine is asleep or
-between networks waits for connectivity rather than recording a false
+These tracked plists are templates. Before running the commands above,
+replace `YOUR_USERNAME` in both copies and `YOUR_PLAYLIST_ID` in the download
+copy. Keep the binary paths absolute. Both pin the `ytt` binary and write
+logs to `~/.local/var/log/youtube-ingest/` (not into the content tree). A tick
+that fires while the machine is asleep or between networks waits for
+connectivity rather than recording a false
 "nothing new".
 
 ### Tracking channels (optional)

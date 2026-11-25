@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,46 @@ func writeVideo(t *testing.T, root, id, meta, slug, body string) {
 	}
 	if err := os.WriteFile(filepath.Join(dir, slug), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDuplicateAcceptedSynopsisFailsTheIndex(t *testing.T) {
+	root := t.TempDir()
+	id := "cSZ-y49e5q8"
+	dir := filepath.Join(root, id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	meta := `{"title":"T","channel":"c","upload_date":"20261120","duration":10}`
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := synopsisBodyForTest("T", "One reading.")
+	other := strings.Replace(body, "One reading.", "The other reading.", 1)
+	if err := os.WriteFile(filepath.Join(dir, "first-reading.md"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "second-reading.md"), []byte(other), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := collectRows(root); err == nil || !strings.Contains(err.Error(), id) || !strings.Contains(err.Error(), "2 synopsis files") {
+		t.Fatalf("duplicate synopsis indexed quietly: %v", err)
+	}
+
+	t.Setenv("YOUTUBE_INGEST_ROOT", root)
+	page := filepath.Join(root, "youtube-knowledge-base.md")
+	const prior = "published page\n"
+	if err := os.WriteFile(page, []byte(prior), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	code := cmdBuildIndex(nil, &stdout, &stderr)
+	content, err := os.ReadFile(page)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 || string(content) != prior || !strings.Contains(stderr.String(), id) {
+		t.Fatalf("exit %d page %q stderr %q", code, content, stderr.String())
 	}
 }
 

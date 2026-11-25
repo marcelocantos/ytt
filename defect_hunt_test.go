@@ -334,6 +334,48 @@ func TestAcceptedSynopsisClosesWithoutRerun(t *testing.T) {
 	}
 }
 
+func TestDuplicateSynopsisDoesNotRerunOrCloseAnalysis(t *testing.T) {
+	root := t.TempDir()
+	id := "YY04jVCKeB4"
+	dir := filepath.Join(root, id)
+	if err := os.MkdirAll(filepath.Join(dir, ".transcript"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{\"title\":\"T\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "first-reading.md"), []byte(synopsisBodyForTest("T", "One.")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "second-reading.md"), []byte(synopsisBodyForTest("T", "Two.")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	calls := filepath.Join(bin, "calls")
+	writeFake(t, bin, "ytt", "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+shellQuote(calls)+"\nexit 99\n")
+	log, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	w := &ingestWorker{root: root, dir: dir, id: id, ytt: filepath.Join(bin, "ytt"), timeout: "timeout", logFile: log}
+	if w.analyze() == 0 {
+		t.Fatal("two synopses were treated as analyzed")
+	}
+	ledger, _ := os.ReadFile(filepath.Join(root, ".processed"))
+	called, _ := os.ReadFile(calls)
+	if strings.Contains(string(ledger), id) || len(called) != 0 {
+		t.Fatalf("ledger %q called %q", ledger, called)
+	}
+	logged, err := os.ReadFile(log.Name())
+	if err != nil || !strings.Contains(string(logged), "2 synopsis files") {
+		t.Fatalf("log %q (%v)", logged, err)
+	}
+}
+
 func TestNewlineMarkdownDoesNotCloseAnalysis(t *testing.T) {
 	root := t.TempDir()
 	id := "BLANK000001"

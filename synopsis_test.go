@@ -107,6 +107,49 @@ func testPick(provider, model string) claudia.ModelPick {
 	return claudia.ModelPick{Provider: claudia.Provider(provider), Model: model}
 }
 
+func TestGrokSynopsisStripsWriteAndShellTools(t *testing.T) {
+	orig := startSynopsisSession
+	t.Cleanup(func() { startSynopsisSession = orig })
+	var got claudia.Config
+	var started bool
+	startSynopsisSession = func(_ context.Context, cfg claudia.Config) (*claudia.Agent, error) {
+		started = true
+		got = cfg
+		return nil, claudia.ErrBrokerRequired
+	}
+	work := t.TempDir()
+	_, err := runClaudiaProvider(context.Background(), "grok", "grok-4.6", "Summarize this transcript", work)
+	if !started || !errors.Is(err, claudia.ErrBrokerRequired) {
+		t.Fatalf("started=%v err=%v", started, err)
+	}
+	if got.Provider != claudia.ProviderGrok || got.Model != "grok-4.6" || got.WorkDir != work {
+		t.Fatalf("seat = %+v", got)
+	}
+	// Claudia's sidecar read-only policy offers no Write and no Bash
+	// (claudia omp.Sandbox). DisallowTools is the retired CLI field:
+	// a sidecar seat refuses it instead of applying it.
+	if got.SandboxMode != "read-only" || got.ApprovalPolicy != "never" {
+		t.Fatalf("sandbox=%q approval=%q", got.SandboxMode, got.ApprovalPolicy)
+	}
+	if len(got.DisallowTools) != 0 || !got.MCPExclusive {
+		t.Fatalf("DisallowTools=%v MCPExclusive=%v", got.DisallowTools, got.MCPExclusive)
+	}
+}
+
+func TestDisallowToolsRefusesGrokSessionBeforeTransport(t *testing.T) {
+	t.Setenv("CLAUDIA_NO_BROKER", "1")
+	t.Setenv("CLAUDIA_BROKER_SOCKET", filepath.Join(t.TempDir(), "absent.sock"))
+	_, err := claudia.StartBrokerContext(context.Background(), claudia.Config{
+		Provider:      claudia.ProviderGrok,
+		Model:         "grok-4.6",
+		WorkDir:       t.TempDir(),
+		DisallowTools: []string{"Bash", "Write"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "DisallowTools") {
+		t.Fatalf("DisallowTools was not refused: %v", err)
+	}
+}
+
 func TestSynopsisRequiresHostBroker(t *testing.T) {
 	for _, tc := range []struct {
 		name, noBroker string
@@ -353,6 +396,46 @@ func TestGenerateSynopsisNonCapacityFailureIsNotCapacityError(t *testing.T) {
 	var cap *capacityError
 	if errors.As(err, &cap) {
 		t.Fatalf("non-capacity failure must not be capacityError: %v", err)
+	}
+}
+
+func TestCmdSynopsisRefusesASecondSynopsis(t *testing.T) {
+	contract, err := filepath.Abs("scripts/playlist-ingest/synopsis-contract.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("YOUTUBE_SYNOPSIS_CONTRACT", contract)
+	origLoad := loadSynopsisPlanUsage
+	t.Cleanup(func() { loadSynopsisPlanUsage = origLoad })
+	loadSynopsisPlanUsage = func(context.Context) ([]claudia.PlanUsage, error) {
+		t.Fatal("synopsis resolved a provider for a directory that already has one")
+		return nil, nil
+	}
+	restore := runSynopsisProvider
+	t.Cleanup(func() { runSynopsisProvider = restore })
+	runSynopsisProvider = func(context.Context, string, string, string, string) (string, error) {
+		t.Fatal("synopsis called the provider beside an existing file")
+		return "", nil
+	}
+	dir := t.TempDir()
+	kept := filepath.Join(dir, "kept-reading.md")
+	if err := os.WriteFile(kept, []byte(synopsisBodyForTest("T", "The reading to keep.")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	code := cmdSynopsis([]string{
+		"--dir", dir, "--title", "T", "--url", "https://youtu.be/dQw4w9WgXcQ",
+	}, &out, &errb)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 1 || out.Len() != 0 || len(entries) != 1 || !strings.Contains(errb.String(), "kept-reading.md") {
+		t.Fatalf("exit=%d stdout=%q files=%v stderr=%s", code, &out, entries, &errb)
+	}
+	got, err := os.ReadFile(kept)
+	if err != nil || !strings.Contains(string(got), "The reading to keep.") {
+		t.Fatalf("existing synopsis changed: %q %v", got, err)
 	}
 }
 

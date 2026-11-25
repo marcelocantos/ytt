@@ -33,6 +33,10 @@ type providerRun func(ctx context.Context, provider, model, prompt, workDir stri
 
 var runSynopsisProvider providerRun = runClaudiaProvider
 
+// startSynopsisSession is the seat a synopsis opens. Tests replace it
+// to see the tool policy without a broker.
+var startSynopsisSession = claudia.StartBrokerContext
+
 var errSynopsisBackend = errors.New("synopsis backend unavailable")
 
 const synopsisBackendExit = 254
@@ -76,6 +80,13 @@ func cmdSynopsis(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stdout, formatSynopsisPick(pick))
 		return 0
+	}
+	if _, existingSlug, err := findSynopsis(*dir, false); err != nil {
+		fmt.Fprintf(stderr, "ytt: synopsis: %v\n", err)
+		return 1
+	} else if existingSlug != "" {
+		fmt.Fprintf(stderr, "ytt: synopsis: %s already holds %s\n", *dir, existingSlug)
+		return 1
 	}
 	contract, err := loadSynopsisContract()
 	if err != nil {
@@ -520,7 +531,7 @@ func runClaudiaProvider(ctx context.Context, provider, model, prompt, workDir st
 	}
 	// Only the host starts the session. Its read-only tools confine
 	// untrusted transcript instructions; YTT writes the returned synopsis.
-	agent, err := claudia.StartBrokerContext(ctx, claudia.Config{
+	agent, err := startSynopsisSession(ctx, claudia.Config{
 		Provider: p, Model: model, WorkDir: workDir,
 		SandboxMode: "read-only", ApprovalPolicy: "never", MCPExclusive: true,
 	})

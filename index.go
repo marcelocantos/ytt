@@ -240,11 +240,15 @@ func collectRows(root string) ([]indexRow, error) {
 
 // findSynopsis prefers a contract synopsis. The index can fall back to the
 // first non-empty Markdown file for rows that predate the contract.
+// Two contract synopses is an error: the directory no longer has one
+// reading, and indexing either of them would hide the other.
 func findSynopsis(dir string, allowLegacy bool) (path, slug string, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return "", "", err
 	}
+	var acceptedPath, acceptedSlug string
+	var acceptedNames []string
 	var fallbackPath, fallbackSlug string
 	for _, e := range entries {
 		if e.IsDir() {
@@ -272,11 +276,21 @@ func findSynopsis(dir string, allowLegacy bool) (path, slug string, err error) {
 			return "", "", err
 		}
 		if accepted {
-			return full, name, nil
+			acceptedNames = append(acceptedNames, name)
+			if acceptedPath == "" {
+				acceptedPath, acceptedSlug = full, name
+			}
+			continue
 		}
 		if allowLegacy && fallbackPath == "" {
 			fallbackPath, fallbackSlug = full, name
 		}
+	}
+	if len(acceptedNames) > 1 {
+		return "", "", fmt.Errorf("%s: %d synopsis files (%s)", dir, len(acceptedNames), strings.Join(acceptedNames, ", "))
+	}
+	if acceptedPath != "" {
+		return acceptedPath, acceptedSlug, nil
 	}
 	return fallbackPath, fallbackSlug, nil
 }

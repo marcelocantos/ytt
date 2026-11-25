@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Paced YouTube DOWNLOAD tick. Install with the analyze sibling:
+  Paced YouTube DOWNLOAD tick template. Replace YOUR_USERNAME and
+  YOUR_PLAYLIST_ID in a local copy before loading. Install with the analyze sibling:
 
     cp scripts/playlist-ingest/launchd/com.marcelocantos.youtube-*.plist \
        ~/Library/LaunchAgents/
@@ -34,8 +35,8 @@
     connector is deliberately not in this path — it is a Claude session
     capability and this job runs bash (measured 2026-07-26, a fresh `claude -p`
     had the Slack tools in 1 of 6 runs).
-  - Paths are absolute and machine-specific (this is a personal scheduler);
-    adjust the home path if installing elsewhere.
+  - Paths stay absolute to pin binary identity. This tracked template is not
+    the live personal scheduler; customize a local copy before loading.
   - This plist is the ingest scheduler. The planned move onto crosshair
     (ytt T7) is set aside: crosshair was retired on 2026-11-20.
 -->
@@ -46,38 +47,38 @@
     <string>com.marcelocantos.youtube-ingest</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/marcelo/.local/bin/ytt</string>
+        <string>/Users/YOUR_USERNAME/.local/bin/ytt</string>
         <string>ingest</string>
         <string>--download</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
-        <string>/Users/marcelo/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <string>/Users/YOUR_USERNAME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>YOUTUBE_INGEST_PLAYLIST</key>
-        <string>https://www.youtube.com/playlist?list=PLDVkHXSf0IIdu_-EN_z0lda-LE_J2VRk8</string>
+        <string>https://www.youtube.com/playlist?list=YOUR_PLAYLIST_ID</string>
         <key>YOUTUBE_INGEST_YTT_BIN</key>
-        <string>/Users/marcelo/.local/bin/ytt</string>
+        <string>/Users/YOUR_USERNAME/.local/bin/ytt</string>
         <key>GROK_BIN</key>
-        <string>/Users/marcelo/.local/bin/grok</string>
+        <string>/Users/YOUR_USERNAME/.local/bin/grok</string>
         <key>CLAUDE_BIN</key>
-        <string>/Users/marcelo/.local/bin/claude</string>
+        <string>/Users/YOUR_USERNAME/.local/bin/claude</string>
         <key>YOUTUBE_CHANNELS_FILE</key>
-        <string>/Users/marcelo/.config/ytt/channels.yaml</string>
+        <string>/Users/YOUR_USERNAME/.config/ytt/channels.yaml</string>
         <key>YOUTUBE_INGEST_BLURTER_BIN</key>
         <string>/opt/homebrew/bin/blurter</string>
         <key>CLAUDIA_BIN</key>
         <string>/opt/homebrew/bin/claudia</string>
         <key>YOUTUBE_INGEST_LOG</key>
-        <string>/Users/marcelo/.local/var/log/youtube-ingest/ingest.log</string>
+        <string>/Users/YOUR_USERNAME/.local/var/log/youtube-ingest/ingest.log</string>
     </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>StartInterval</key>
     <integer>1200</integer>
     <key>StandardOutPath</key>
-    <string>/Users/marcelo/.local/var/log/youtube-ingest/launchd.log</string>
+    <string>/Users/YOUR_USERNAME/.local/var/log/youtube-ingest/launchd.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/marcelo/.local/var/log/youtube-ingest/launchd.log</string>
+    <string>/Users/YOUR_USERNAME/.local/var/log/youtube-ingest/launchd.log</string>
 </dict>
 </plist>

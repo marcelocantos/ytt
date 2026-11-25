@@ -228,8 +228,9 @@ Do not aggregate these into a scalar.
 
 - **Priority:** P2
 - **Dimensions:** Security / dependencies
-- **Status:** observed fact (mitigations documented as residual)
-- **Evidence:**
+- **Status:** closed (2026-11-25, 🎯T20.6)
+- **Closure:** `runClaudiaProvider` starts the Grok seat with `SandboxMode: "read-only"` and `ApprovalPolicy: "never"`. On claudia v0.76 that sandbox is the sidecar policy that offers no Write and no Bash. `DisallowTools` is refused before transport (`TestDisallowToolsRefusesGrokSessionBeforeTransport`); the shipped path does not set it. `TestGrokSynopsisStripsWriteAndShellTools` fails if the seat is opened without that policy. The historical line numbers below described the August 2026 ladder and do not match this path.
+- **Evidence (historical, 2026-08-22):**
   - `synopsis.go:353-361`: `DisallowTools` is set only for `ProviderClaude`; Codex gets `workspace-write` + `never`; **Grok has neither**.
   - Default ladder is Grok first (`synopsis.go:25`, `synopsis.go:92-98`).
   - Comment at `synopsis.go:355-356`: “Transcript is untrusted input.”
@@ -296,8 +297,9 @@ Do not aggregate these into a scalar.
 
 - **Priority:** P3
 - **Dimensions:** Build / release / operations; Documentation / governance
-- **Status:** observed fact (deliberate exception with residue)
-- **Evidence:**
+- **Status:** closed (2026-11-25, 🎯T20.10)
+- **Closure:** The bundled plists are explicitly templates with `YOUR_USERNAME` home paths and `YOUR_PLAYLIST_ID`; README requires substitution before loading. Absolute binary pins and schedules are preserved. `TestBundledLaunchdTemplatesHaveNoPersonalInputs` parses both XML files and rejects the personal home or a `list=PL…` playlist. The test failed on both prior plists. No installed launchd file or job was touched.
+- **Evidence (historical, 2026-08-22):**
   - `scripts/playlist-ingest/launchd/com.marcelocantos.youtube-ingest.plist:49-75` hard-codes `/Users/marcelo/.local/bin/ytt`, a personal playlist URL, `GROK_BIN`/`CLAUDE_BIN`, blurter under `/opt/homebrew`.
   - README (`README.md:164-176`) says edit paths first; 🎯T7.1 required committing the live plist to kill binary-identity skew.
 - **Mechanism:** `cp` of the bundled plist onto another Mac points at this owner's binaries and playlist. The playlist ID is not a secret but is personal. Docs and the file disagree on whether this is a template or the production scheduler.
@@ -305,7 +307,7 @@ Do not aggregate these into a scalar.
 - **Counterevidence checked:** T7.1 / comments in the plist explain why pins are absolute. This is accepted personal-tool shape, not an accidental leak of credentials (no tokens in-tree).
 - **Smallest coherent remediation:** keep pins, replace the playlist URL with a placeholder in the tracked copy, or ship `*.plist.example` and gitignore the live one.
 - **Verification:** tracked plist has no `list=PL…` personal ID (if example-ized).
-- **Ratchet candidate:** none until T7 retires launchd.
+- **Ratchet:** `TestBundledLaunchdTemplatesHaveNoPersonalInputs` runs in `make test`.
 
 ## Redundancy and competing-source-of-truth inventory
 
@@ -355,7 +357,7 @@ Overlap with entropy: ENT-003/ENT-007 are the items that would become hygiene `c
 | `ytt build-index` table/TL;DR/Caveat | Shipped: Go tests + build-index.bats | |
 | Synopsis ladder (capacity, skip missing, write file) | Shipped: `synopsis_test.go` with stubbed `runSynopsisProvider` | |
 | Live Claudia grok/claude/codex | **Nothing in CI** | 🎯T17 residual; live plist is the operational path |
-| Grok tool policy | Manual / claudia T23 | ENT-006 |
+| Grok tool policy | Shipped: `TestGrokSynopsisStripsWriteAndShellTools` | ENT-006 closed |
 | bash 3.2 syntax + bats | Shipped: CI `scripts-bash32` | Not re-run here (no macOS runner) |
 | `make test-go` in this workspace | **Fails** | ENT-003 |
 | Release tag = `main.version` | Shipped: release.yml | Not exercised this run |
