@@ -6,10 +6,12 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -39,13 +41,28 @@ func readIngestLines(path string) ([]string, error) {
 }
 
 func readIngestSet(path string) (map[string]bool, error) {
-	lines, err := readIngestLines(path)
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]bool{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		return nil, err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(string(data), "\n")
 	set := make(map[string]bool, len(lines))
 	for _, line := range lines {
-		set[line] = true
+		if ingestVideoID.MatchString(line) {
+			set[line] = true
+		}
 	}
 	return set, nil
 }

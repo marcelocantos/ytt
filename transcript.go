@@ -168,6 +168,9 @@ func Fetch(ctx context.Context, args *FetchArgs) (*Transcript, error) {
 	if meta.ID == "" {
 		return nil, fmt.Errorf("yt-dlp produced no usable metadata for %s", args.VideoID)
 	}
+	if meta.ID != args.VideoID {
+		return nil, fmt.Errorf("yt-dlp metadata id %q does not match requested video %q", meta.ID, args.VideoID)
+	}
 
 	code, path, err := findSubtitleFile(dir, meta, langs)
 	if err != nil {
@@ -256,6 +259,9 @@ func findSubtitleFile(dir string, meta ytDlpMeta, langs []string) (code, path st
 		name := e.Name()
 		if !strings.HasSuffix(name, ".json3") {
 			continue
+		}
+		if !strings.HasPrefix(name, meta.ID+".") {
+			return "", "", fmt.Errorf("subtitle file %q does not match requested video %q", name, meta.ID)
 		}
 		// <id>.<lang>.json3
 		trimmed := strings.TrimSuffix(name, ".json3")

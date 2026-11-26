@@ -119,6 +119,10 @@ func cmdSynopsis(args []string, stdout, stderr io.Writer) int {
 	}
 
 	path := filepath.Join(*dir, slug)
+	if err := validateSynopsisSource(body, synopsisURLVideoID(*url)); err != nil {
+		fmt.Fprintf(stderr, "ytt: synopsis: %v\n", err)
+		return 1
+	}
 	if err := writeIngestFile(path, []byte(body)); err != nil {
 		fmt.Fprintf(stderr, "ytt: synopsis: writing %s: %v\n", path, err)
 		return 1
@@ -369,14 +373,62 @@ func parseSynopsisReply(raw string) (slug, body string, err error) {
 	return "", "", errors.New("reply missing synopsis title and source")
 }
 
-func synopsisFileAccepted(path string) (bool, error) {
+func synopsisFileAccepted(path string, videoID string) (bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return false, err
 	}
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if videoID != "" {
+		if err := validateSynopsisSource(text, videoID); err != nil {
+			return false, err
+		}
+	}
 	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 	return validateSynopsisBody(lines) == nil, nil
+}
+
+// synopsisURLVideoID accepts only unambiguous YouTube video URLs. A v query
+// on an unrelated host or path is not evidence of the video's identity.
+func synopsisURLVideoID(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
+		return ""
+	}
+	var id string
+	switch strings.ToLower(u.Hostname()) {
+	case "youtu.be", "www.youtu.be":
+		id = strings.TrimPrefix(u.Path, "/")
+	case "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com":
+		if u.Path == "/watch" {
+			if values := u.Query()["v"]; len(values) == 1 {
+				id = values[0]
+			}
+		} else if strings.HasPrefix(u.Path, "/shorts/") {
+			id = strings.TrimPrefix(u.Path, "/shorts/")
+		} else if strings.HasPrefix(u.Path, "/embed/") {
+			id = strings.TrimPrefix(u.Path, "/embed/")
+		}
+	}
+	if !ingestVideoID.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
+func validateSynopsisSource(body, videoID string) error {
+	inFence := false
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "```") {
+			inFence = !inFence
+		} else if source, ok := strings.CutPrefix(line, "Source: "); ok && !inFence {
+			if videoID == "" || synopsisURLVideoID(source) != videoID {
+				return fmt.Errorf("synopsis Source URL does not identify requested video %q", videoID)
+			}
+		}
+	}
+	return nil
 }
 
 func validateSynopsisBody(lines []string) error {

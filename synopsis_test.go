@@ -502,7 +502,7 @@ func TestCmdSynopsisWritesFile(t *testing.T) {
 func TestExistingSynopsisRequiresTitleHeading(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "topic.md")
 	mustReview(t, os.WriteFile(path, []byte(strings.TrimPrefix(synopsisBodyForTest("Title", "A summary."), "# ")), 0o644))
-	if got, err := synopsisFileAccepted(path); err != nil || got {
+	if got, err := synopsisFileAccepted(path, "dQw4w9WgXcQ"); err != nil || got {
 		t.Fatalf("accepted synopsis without a title heading: %v, %v", got, err)
 	}
 }

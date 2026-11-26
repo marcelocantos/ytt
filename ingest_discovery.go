@@ -321,9 +321,6 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 	var pending, listed []string
 	var latest string
 	channelArgs := []string{"yt-dlp", "--flat-playlist", "--lazy-playlist"}
-	if boot {
-		channelArgs = []string{"yt-dlp", "--flat-playlist", "--playlist-end", "20"}
-	}
 	cmd := r.timed(fetchCallTimeout, append(channelArgs, "--print", ingestListingPrint, feed)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -343,16 +340,22 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 			scanned++
 			return scanned >= channelScanLimit, nil
 		}
+		if boot {
+			// Bound all listing rows, including non-public and rejected ids.
+			// The first public id ends bootstrap without a fixed prefix window.
+			scanned++
+			limited = scanned >= channelScanLimit
+		}
 		id, err := r.listingID(line, rejected)
 		if err != nil || id == "" {
-			return false, err
+			return limited, err
 		}
 		if !ingestVideoID.MatchString(id) {
 			r.log("dropping junk id from queue: %s", id)
-			return false, nil
+			return limited, nil
 		}
 		if rejected[id] || seen[id] {
-			return false, nil
+			return limited, nil
 		}
 		if boot {
 			latest = id
@@ -439,7 +442,17 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 			r.issue(fmt.Sprintf("channel @%s: feed fetch FAILED (rc=%d); skipping this run: %s",
 				handle, rc, commandDiagnostic(&stderr, "no diagnostic output")))
 		} else if boot {
-			r.log("channel @%s: no public video in latest 20", handle)
+			if limited {
+				r.discoveryFailures++
+				r.issue(fmt.Sprintf("channel @%s: no public video within %d listing rows; bootstrap incomplete", handle, channelScanLimit))
+				if !r.dry {
+					if err := os.Remove(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+						return err
+					}
+				}
+			} else {
+				r.log("channel @%s: no public video in feed", handle)
+			}
 		} else {
 			r.log("channel @%s: nothing new", handle)
 		}

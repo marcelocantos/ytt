@@ -271,7 +271,11 @@ func findSynopsis(dir string, allowLegacy bool) (path, slug string, err error) {
 		}
 		// A contract synopsis wins over a stray notes.md that sorts first.
 		// Legacy rows that predate the contract stay eligible as the fallback.
-		accepted, err := synopsisFileAccepted(full)
+		videoID := filepath.Base(dir)
+		if !ingestVideoID.MatchString(videoID) {
+			videoID = "" // Standalone synopsis directories need not be video ids.
+		}
+		accepted, err := synopsisFileAccepted(full, videoID)
 		if err != nil {
 			return "", "", err
 		}

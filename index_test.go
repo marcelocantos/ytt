@@ -43,7 +43,7 @@ func TestDuplicateAcceptedSynopsisFailsTheIndex(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(meta), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	body := synopsisBodyForTest("T", "One reading.")
+	body := strings.ReplaceAll(synopsisBodyForTest("T", "One reading."), "dQw4w9WgXcQ", id)
 	other := strings.Replace(body, "One reading.", "The other reading.", 1)
 	if err := os.WriteFile(filepath.Join(dir, "first-reading.md"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)

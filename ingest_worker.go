@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -90,22 +92,49 @@ func runIngestWorker(args []string, stderr io.Writer) int {
 }
 
 func downloadComplete(dir string) bool {
-	return nonemptyFile(filepath.Join(dir, ".transcript", "transcript.json")) &&
-		nonemptyFile(filepath.Join(dir, "meta.json"))
+	id := filepath.Base(dir)
+	for path, field := range map[string]string{
+		filepath.Join(dir, ".transcript", "transcript.json"): "video_id",
+		filepath.Join(dir, "meta.json"):                      "id",
+	} {
+		data, err := os.ReadFile(path)
+		if err != nil || validateDownloadIdentity(data, field, id) != nil {
+			return false
+		}
+	}
+	return true
 }
 
-func nonemptyFile(path string) bool {
-	st, err := os.Stat(path)
-	return err == nil && st.Size() > 0
-}
-
-func appendIngestID(path, id string) error {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+func appendIngestID(path, id string) (err error) {
+	if !ingestVideoID.MatchString(id) {
+		return fmt.Errorf("invalid ledger video id %q", id)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
 	}
-	_, err = fmt.Fprintln(f, id)
-	return errors.Join(err, f.Close())
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return err
+	}
+	prefix := ""
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		end := bytes.LastIndexByte(data, '\n') + 1
+		if ingestVideoID.Match(data[end:]) {
+			// The reader already accepts a complete final id without a
+			// newline. Preserve it, but separate it from this append.
+			prefix = "\n"
+		} else if err := f.Truncate(int64(end)); err != nil {
+			return err
+		}
+	}
+	_, err = io.WriteString(f, prefix+id+"\n")
+	return err
 }
 
 func (w *ingestWorker) log(format string, args ...any) {
@@ -200,8 +229,8 @@ func (w *ingestWorker) download() int {
 	if err != nil {
 		return w.failDownload("transcript json malformed", "transcript json malformed")
 	}
-	if err := writeIngestFile(filepath.Join(transcript, "transcript.json"), formatted); err != nil {
-		return w.failDownload("", fmt.Sprintf("could not write transcript: %v", err))
+	if err := validateDownloadIdentity(formatted, "video_id", w.id); err != nil {
+		return w.failDownload("", err.Error())
 	}
 	var stderr bytes.Buffer
 	cmd := ingestTimeout(w.timeout, fetchCallTimeout, "yt-dlp", "--skip-download", "--print-json", w.url)
@@ -218,6 +247,12 @@ func (w *ingestWorker) download() int {
 		}
 		return w.failDownload(reason, "meta fetch failed")
 	}
+	if err := validateDownloadIdentity(meta, "id", w.id); err != nil {
+		return w.failDownload("", err.Error())
+	}
+	if err := writeIngestFile(filepath.Join(transcript, "transcript.json"), formatted); err != nil {
+		return w.failDownload("", fmt.Sprintf("could not write transcript: %v", err))
+	}
 	if err := writeIngestFile(filepath.Join(w.dir, "meta.json"), meta); err != nil {
 		return w.failDownload("", fmt.Sprintf("could not write metadata: %v", err))
 	}
@@ -226,6 +261,18 @@ func (w *ingestWorker) download() int {
 		w.log("could not clear download cooldown")
 	}
 	return 0
+}
+
+func validateDownloadIdentity(data []byte, field, expected string) error {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(data, &object); err != nil {
+		return fmt.Errorf("invalid download JSON: %w", err)
+	}
+	var id string
+	if err := json.Unmarshal(object[field], &id); err != nil || id != expected {
+		return fmt.Errorf("download %s %q does not match requested video %q", field, id, expected)
+	}
+	return nil
 }
 
 func (w *ingestWorker) title() string {
@@ -314,22 +361,20 @@ func (w *ingestWorker) paceDownload() error {
 	if minimum < 0 || maximum < minimum || maximum > int((1<<63-1)/time.Second) {
 		return fmt.Errorf("invalid pacing bounds: %d–%d seconds", minimum, maximum)
 	}
-	gate := filepath.Join(w.root, ".fetch.lock")
-	for {
-		err := os.Mkdir(gate, 0o755)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-		if st, err := os.Stat(gate); err == nil && time.Since(st.ModTime()) >= 2*time.Minute {
-			_ = os.Remove(gate)
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
 	target, err := func() (int64, error) {
-		defer os.Remove(gate)
+		// A kernel lock cannot be stolen from a slow live holder and is
+		// released on process exit. Keep its inode and sleep outside it.
+		// Use a separate name from the former mkdir lock so a leftover
+		// directory from an interrupted older run does not block recovery.
+		gate, err := os.OpenFile(filepath.Join(w.root, ".fetch.flock"), os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			return 0, err
+		}
+		defer gate.Close()
+		if err := syscall.Flock(int(gate.Fd()), syscall.LOCK_EX); err != nil {
+			return 0, err
+		}
+		defer syscall.Flock(int(gate.Fd()), syscall.LOCK_UN)
 		now := time.Now().Unix()
 		stamp := filepath.Join(w.root, ".fetch.stamp")
 		lines, err := readIngestLines(stamp)

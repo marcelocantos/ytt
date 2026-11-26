@@ -63,7 +63,7 @@ func TestFetchJSON3KeepsCuesAroundAFractionalTimestamp(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := Fetch(context.Background(), &FetchArgs{
-		VideoID:  "vidjson3flt",
+		VideoID:  "vidjson3",
 		Langs:    []string{"en"},
 		YtDlpBin: writeFakeYtDlp(t, fixture, humanJSON3Meta),
 	})
@@ -79,7 +79,7 @@ func TestFetchJSON3KeepsCuesAroundAFractionalTimestamp(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err = Fetch(context.Background(), &FetchArgs{
-		VideoID:  "vidjson3flt",
+		VideoID:  "vidjson3",
 		Langs:    []string{"en"},
 		YtDlpBin: writeFakeYtDlp(t, fixture, humanJSON3Meta),
 	})

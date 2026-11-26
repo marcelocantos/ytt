@@ -265,10 +265,10 @@ func TestStrayMarkdownDoesNotCloseAnalysis(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, ".transcript"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte("{}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte(fmt.Sprintf(`{"video_id":%q}`, id)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{\"title\":\"T\"}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(fmt.Sprintf(`{"title":"T","id":%q}`, id)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("draft\n"), 0o644); err != nil {
@@ -300,16 +300,16 @@ func TestAcceptedSynopsisClosesWithoutRerun(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, ".transcript"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte("{}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte(fmt.Sprintf(`{"video_id":%q}`, id)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{\"title\":\"T\"}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(fmt.Sprintf(`{"title":"T","id":%q}`, id)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("draft\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "topic.md"), []byte(synopsisBodyForTest("T", "Fine.")), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "topic.md"), []byte(strings.ReplaceAll(synopsisBodyForTest("T", "Fine."), "dQw4w9WgXcQ", filepath.Base(dir))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	bin := t.TempDir()
@@ -341,16 +341,16 @@ func TestDuplicateSynopsisDoesNotRerunOrCloseAnalysis(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, ".transcript"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte("{}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte(fmt.Sprintf(`{"video_id":%q}`, id)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{\"title\":\"T\"}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(fmt.Sprintf(`{"title":"T","id":%q}`, id)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "first-reading.md"), []byte(synopsisBodyForTest("T", "One.")), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "first-reading.md"), []byte(strings.ReplaceAll(synopsisBodyForTest("T", "One."), "dQw4w9WgXcQ", filepath.Base(dir))), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "second-reading.md"), []byte(synopsisBodyForTest("T", "Two.")), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "second-reading.md"), []byte(strings.ReplaceAll(synopsisBodyForTest("T", "Two."), "dQw4w9WgXcQ", filepath.Base(dir))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	bin := t.TempDir()
@@ -383,10 +383,10 @@ func TestNewlineMarkdownDoesNotCloseAnalysis(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, ".transcript"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte("{}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte(fmt.Sprintf(`{"video_id":%q}`, id)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte("{\"title\":\"T\"}\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(fmt.Sprintf(`{"title":"T","id":%q}`, id)), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("\n"), 0o644); err != nil {
@@ -424,7 +424,7 @@ func TestIndexPrefersContractSynopsisOverStrayMarkdown(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "notes.md"), []byte("draft\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "topic.md"), []byte(synopsisBodyForTest("T", "The real summary.")), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "topic.md"), []byte(strings.ReplaceAll(synopsisBodyForTest("T", "The real summary."), "dQw4w9WgXcQ", filepath.Base(dir))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := collectRows(root)
@@ -640,7 +640,7 @@ func TestUnreadableSynopsisFailsIndexEvenWithLaterValidSynopsis(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "VIDEO000001")
 	mustReview(t, os.Mkdir(dir, 0o755))
-	mustReview(t, os.WriteFile(filepath.Join(dir, "topic.md"), []byte(synopsisBodyForTest("T", "Fine.")), 0o644))
+	mustReview(t, os.WriteFile(filepath.Join(dir, "topic.md"), []byte(strings.ReplaceAll(synopsisBodyForTest("T", "Fine."), "dQw4w9WgXcQ", filepath.Base(dir))), 0o644))
 	notes := filepath.Join(dir, "notes.md")
 	if os.Geteuid() == 0 {
 		mustReview(t, os.Symlink(dir, notes))
