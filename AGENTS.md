@@ -39,6 +39,18 @@ Go 1.26. CI also runs bats under macOS `/bin/bash` 3.2. Do not add
 bash-4 constructs (`mapfile`, associative arrays) to the ingest
 scripts.
 
+## Code signing
+
+Every local build of the macOS binary is signed with Canticode's Developer
+ID under the fixed identifier `com.marcelocantos.ytt` (`scripts/sign.sh`,
+called by `make build`). An ad hoc signature changes with every rebuild, so
+macOS re-asks for each privacy grant; the Developer ID designated requirement
+(identifier plus team `N29CRQ669R`) survives rebuilds. The identifier is the
+same for dev and release builds. A missing identity or signing failure leaves
+the binary ad hoc and says so; it never fails the build. Do not change the
+identifier. Release tarballs are built in CI, which has no certificate, so
+they ship ad hoc until release packaging moves onto this Mac.
+
 ## Conventions
 
 - Go: `~/.claude/go.md` (no functional-options APIs).

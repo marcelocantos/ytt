@@ -19,6 +19,7 @@ all: vet test build
 
 build:
 	go build -trimpath -ldflags "$(LDFLAGS)" -o ytt .
+	scripts/sign.sh com.marcelocantos.ytt ytt
 
 # Full local suite: Go unit tests plus the bats shell tests that still cover
 # the ingest pipeline.
