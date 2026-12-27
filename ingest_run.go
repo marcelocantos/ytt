@@ -124,7 +124,22 @@ parsed:
 		return r.abort("could not seed ingest liveness stamp: " + err.Error())
 	}
 	if len(downloads) == 0 && (r.stage == downloadStage || len(pending) == 0) {
-		r.checkStaleness(stamp)
+		// An empty analysis queue is expected while downloads are paused.
+		// Leave the stamp untouched so expiry restores the liveness check.
+		if r.stage == analyzeStage && !r.deferred {
+			cooldown, rc := r.control("download-ready")
+			switch rc {
+			case 0:
+			case ingestDeferred:
+				r.deferred = true
+				r.log("idle analysis: %s", cooldown)
+			default:
+				r.issue("download cooldown check failed: " + cooldown)
+			}
+		}
+		if !r.deferred {
+			r.checkStaleness(stamp)
+		}
 		if r.discoveryFailures > 0 {
 			r.log("nothing to do — but %d discovery source(s) FAILED; results incomplete", r.discoveryFailures)
 		} else {

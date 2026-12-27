@@ -684,6 +684,18 @@ EOF
 
 # --- staleness backstop: success that produces nothing, forever -------------
 
+@test "staleness: idle analysis defers during a download cooldown without reporting recovery" {
+    channels_with "@quietchan"
+    set_last_ingest_days_ago 15
+    printf 'HTTP Error 429\n' | "$YTT_GO_BIN" ingest-control download-failure || [ "$?" -eq 75 ]
+
+    run_ingest --analyze
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"idle analysis: YouTube download deferred until "*"after HTTP 429"* ]] || false
+    [ ! -s "$BLURTER_LOG" ]
+}
+
 @test "staleness: tracked channels producing nothing for too long is unhealthy" {
     channels_with "@quietchan"
     set_channel quietchan "OLD--------"
