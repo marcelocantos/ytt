@@ -883,6 +883,124 @@ func TestDownloadLockSerializesOneVideo(t *testing.T) {
 	}
 }
 
+func writeCompleteDownload(t *testing.T, dir, id string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, ".transcript"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".transcript", "transcript.json"), []byte(fmt.Sprintf("{\"video_id\":%q}", id)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "meta.json"), []byte(fmt.Sprintf("{\"title\":\"T\",\"id\":%q}", id)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSweepRechecksRejectedDownloadUnderLock(t *testing.T) {
+	root := t.TempDir()
+	id := "REJECTED---"
+	dir := filepath.Join(root, id)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "marker"), []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logFile, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	w := &ingestWorker{root: root, id: id, dir: dir, logFile: logFile}
+	unlock, err := w.lockDownload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &ingestRun{root: root}
+	done := make(chan error, 1)
+	go func() {
+		_, sweepErr := r.sweepOrphans(map[string]bool{}, map[string]bool{id: true})
+		done <- sweepErr
+	}()
+	select {
+	case sweepErr := <-done:
+		t.Fatalf("sweep removed a rejected download while its worker held the lock: %v", sweepErr)
+	case <-time.After(200 * time.Millisecond):
+	}
+	writeCompleteDownload(t, dir, id)
+	unlock()
+	select {
+	case sweepErr := <-done:
+		if sweepErr != nil {
+			t.Fatal(sweepErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sweep did not finish after the download lock was released")
+	}
+	if !downloadComplete(dir) {
+		t.Fatal("sweep removed a download that finished while it waited")
+	}
+}
+
+func TestSweepRemovesIncompleteRejectedDownload(t *testing.T) {
+	root := t.TempDir()
+	id := "REJECTED---"
+	dir := filepath.Join(root, id)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &ingestRun{root: root}
+	if _, err := r.sweepOrphans(map[string]bool{}, map[string]bool{id: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("incomplete rejected directory still present: %v", err)
+	}
+}
+
+func TestReclaimDoesNotFollowADifferentCase(t *testing.T) {
+	root := t.TempDir()
+	stored := "AbCdEfGhIjK"
+	queued := "abcdefghijk"
+	dir := filepath.Join(root, stored)
+	writeCompleteDownload(t, dir, stored)
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(dir, old, old); err != nil {
+		t.Fatal(err)
+	}
+	logFile, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	w := &ingestWorker{root: root, dir: filepath.Join(root, queued), id: queued, logFile: logFile, ownsDir: true}
+	removed, err := w.reclaimOrphan()
+	if err != nil || removed {
+		t.Fatalf("case variant reclaimed: removed=%v err=%v", removed, err)
+	}
+	if rc := w.failDownload("mock failure", "mock failure"); rc != 1 {
+		t.Fatalf("failDownload rc = %d", rc)
+	}
+	if !downloadComplete(dir) {
+		t.Fatal("a different case deleted the completed download")
+	}
+	if _, err := os.Stat(filepath.Join(root, queued)); err == nil && queued != stored {
+		info, statErr := os.Lstat(filepath.Join(root, queued))
+		storedInfo, storedErr := os.Lstat(dir)
+		if statErr == nil && storedErr == nil && os.SameFile(info, storedInfo) {
+			if rc := w.download(); rc == 0 {
+				t.Fatal("download treated another video's directory as its own")
+			}
+			if !downloadComplete(dir) {
+				t.Fatal("download rewrote a completed video reached through a different case")
+			}
+			if log := mustRead(logFile.Name()); strings.Contains(log, "download start") {
+				t.Fatal("download started in a directory whose spelling differs")
+			}
+		}
+	}
+}
+
 func TestFanoutDoesNotExportOrphanIDs(t *testing.T) {
 	if old, ok := os.LookupEnv("YOUTUBE_INGEST_ORPHAN_IDS"); ok {
 		t.Cleanup(func() { _ = os.Setenv("YOUTUBE_INGEST_ORPHAN_IDS", old) })

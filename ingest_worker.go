@@ -167,7 +167,14 @@ func (w *ingestWorker) failDownload(reason, detail string) int {
 	}
 	// A download that finished while this worker waited belongs to the
 	// worker that finished it, even if ownsDir was set on an earlier attempt.
-	if !w.ownsDir || downloadComplete(w.dir) {
+	// A case-insensitive volume can also resolve this id to a different
+	// video's directory; that directory is not ours to remove.
+	foreign, err := foreignDownloadDir(w.root, w.id)
+	if err != nil {
+		w.log("could not read download directory: %v", err)
+		return 1
+	}
+	if !w.ownsDir || foreign || downloadComplete(w.dir) {
 		return 1
 	}
 	if err := os.RemoveAll(w.dir); err != nil {
@@ -176,17 +183,17 @@ func (w *ingestWorker) failDownload(reason, detail string) int {
 	return 1
 }
 
-// lockDownload serializes every worker for this video id. The age check
-// and the removal have to be one critical section, and the lock has to
-// cover later retries: otherwise a second worker can delete the directory
-// the first worker just created, or the first can delete a download the
-// second has completed.
-func (w *ingestWorker) lockDownload() (func(), error) {
-	dir := filepath.Join(w.root, ".download-locks")
+// lockIngestDownload serializes every process that creates or deletes this
+// video's directory. The age check and a removal have to be one critical
+// section, and the lock has to cover later retries and a sweep that wants
+// to drop a rejected directory. Otherwise one process can delete a
+// directory another process has just created or finished.
+func lockIngestDownload(root, id string) (func(), error) {
+	dir := filepath.Join(root, ".download-locks")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, w.id), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(filepath.Join(dir, id), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -200,6 +207,73 @@ func (w *ingestWorker) lockDownload() (func(), error) {
 	}, nil
 }
 
+func (w *ingestWorker) lockDownload() (func(), error) {
+	return lockIngestDownload(w.root, w.id)
+}
+
+// exactDirectoryEntry reports whether parent has an entry spelled name.
+// Lookup alone is not enough: a case-insensitive volume resolves a
+// different spelling to the same directory.
+func exactDirectoryEntry(parent, name string) (bool, error) {
+	f, err := os.Open(parent)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(-1)
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range names {
+		if entry == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// foreignDownloadDir reports that a lookup of id finds a directory whose
+// on-disk name is different. Removing or writing that directory would
+// destroy a different video.
+func foreignDownloadDir(root, id string) (bool, error) {
+	exact, err := exactDirectoryEntry(root, id)
+	if err != nil || exact {
+		return false, err
+	}
+	_, err = os.Lstat(filepath.Join(root, id))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// removeRejectedIncomplete deletes a rejected directory only while holding
+// its download lock, and only after checking again that the download is
+// still incomplete. The check and the removal have to be one section: the
+// worker can finish between them.
+func removeRejectedIncomplete(root, id string) error {
+	unlock, err := lockIngestDownload(root, id)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	exact, err := exactDirectoryEntry(root, id)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(root, id)
+	if !exact || downloadComplete(path) {
+		return nil
+	}
+	return os.RemoveAll(path)
+}
+
 // reclaimOrphan removes an old incomplete directory that is still waiting
 // to be retried. The caller holds the per-video lock. A fresh directory,
 // a processed id, and a finished download are left alone. Nothing is read
@@ -210,6 +284,13 @@ func (w *ingestWorker) reclaimOrphan() (bool, error) {
 		return false, err
 	}
 	if processed[w.id] {
+		return false, nil
+	}
+	foreign, err := foreignDownloadDir(w.root, w.id)
+	if err != nil {
+		return false, err
+	}
+	if foreign {
 		return false, nil
 	}
 	st, err := os.Stat(w.dir)
@@ -242,6 +323,15 @@ func (w *ingestWorker) download() int {
 		return 1
 	}
 	defer unlock()
+	foreign, err := foreignDownloadDir(w.root, w.id)
+	if err != nil {
+		w.log("could not read download directory: %v", err)
+		return 1
+	}
+	if foreign {
+		w.log("leaving directory whose spelling differs from %s", w.id)
+		return 1
+	}
 	if downloadComplete(w.dir) {
 		w.log("already downloaded")
 		return 0

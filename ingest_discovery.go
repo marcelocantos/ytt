@@ -219,7 +219,7 @@ func (r *ingestRun) sweepOrphans(processed, rejected map[string]bool) ([]string,
 			continue
 		}
 		if !r.dry {
-			if err := os.RemoveAll(path); err != nil {
+			if err := removeRejectedIncomplete(r.root, id); err != nil {
 				return nil, err
 			}
 		}
