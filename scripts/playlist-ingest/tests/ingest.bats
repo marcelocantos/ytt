@@ -819,6 +819,95 @@ EOF
     grep -q "after 1 attempt" "$ROOT/.ingest.log"
 }
 
+@test "rate-limit recovery does not walk channels after a playlist 429" {
+    channels_with "@a" "@b"
+    set_channel a "CHANA------"
+    set_channel b "CHANB------"
+    set_playlist ""
+    export MOCK_YT_DLP_PLAYLIST_FAIL=429
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"YouTube download deferred until"* ]] || false
+    [[ "$output" != *"channel @"* ]] || false
+    [[ "$output" != *"UNHEALTHY"* ]] || false
+    [ ! -e "$ROOT/CHANA------/.transcript/transcript.json" ]
+    [ ! -e "$ROOT/CHANB------/.transcript/transcript.json" ]
+}
+
+@test "rate-limit recovery continues past a channel with nothing left to download" {
+    channels_with "@a" "@b"
+    set_channel a "CHANA------"
+    set_channel b "CHANB------"
+    set_playlist ""
+    mkdir -p "$ROOT/CHANA------/.transcript"
+    printf '%s\n' '{"video_id":"CHANA------"}' > "$ROOT/CHANA------/.transcript/transcript.json"
+    printf '%s\n' '{"id":"CHANA------"}' > "$ROOT/CHANA------/meta.json"
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"channel @b:"* ]] || false
+    [ -s "$ROOT/CHANB------/.transcript/transcript.json" ]
+}
+
+@test "a channel listing 429 stops the rest of discovery" {
+    channels_with "@a" "@b"
+    set_channel a "CHANA------"
+    set_channel b "CHANB------"
+    set_playlist ""
+    export MOCK_YT_DLP_CHANNEL_429=a
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"YouTube download deferred until"* ]] || false
+    [[ "$output" != *"channel @b:"* ]] || false
+    [ ! -e "$ROOT/CHANB------/.transcript/transcript.json" ]
+}
+
+@test "a failed recovery probe during the grace period does not raise freshness" {
+    channels_with "@quietchan"
+    set_last_ingest_days_ago 15
+    export YOUTUBE_INGEST_QUEUE="$BATS_TEST_TMPDIR/backfill.ids"
+    printf '%s\n' "QIDPROBE---" > "$YOUTUBE_INGEST_QUEUE"
+    export MOCK_YTT_FAIL="QIDPROBE---"
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest
+
+    [[ "$output" == *"freshness waits for the recovery probe"* ]] || false
+    [[ "$output" != *"nothing ingested for"* ]] || false
+}
+
+@test "a failed recovery probe after the grace period is still unhealthy" {
+    channels_with "@quietchan"
+    set_last_ingest_days_ago 15
+    export YOUTUBE_INGEST_QUEUE="$BATS_TEST_TMPDIR/backfill.ids"
+    printf '%s\n' "QIDPROBE---" > "$YOUTUBE_INGEST_QUEUE"
+    export MOCK_YTT_FAIL="QIDPROBE---"
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 3 * 3600 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing ingested for 15 days"* ]] || false
+}
+
 @test "a recovery probe that is rate-limited again does not raise the freshness alarm" {
     channels_with "@quietchan"
     set_last_ingest_days_ago 15

@@ -77,10 +77,28 @@ func cmdIngestControl(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 	if err != nil {
 		fmt.Fprintf(stderr, "ytt ingest-control: %v\n", err)
 	}
-	// A liveness-stamp error still leaves the cooldown in force. Return the
-	// deferral so the rest of the batch stops, instead of discarding the pause.
-	if args[0] != "download-succeeded" && now.Before(state.Until) {
+	rc := controlExit(args[0], now, state, err)
+	if rc == ingestDeferred {
 		fmt.Fprintf(stdout, "YouTube download deferred until %s after HTTP 429\n", state.Until.UTC().Format(time.RFC3339))
+	}
+	return rc
+}
+
+// livenessError is a cooldown that was persisted, with a warning about the
+// stamp used to date it. Any other error means the deadline is not on disk.
+type livenessError struct{ err error }
+
+func (e *livenessError) Error() string { return e.err.Error() }
+func (e *livenessError) Unwrap() error { return e.err }
+
+func controlExit(action string, now time.Time, state downloadBackoff, err error) int {
+	if err != nil {
+		var warn *livenessError
+		if !errors.As(err, &warn) {
+			return 1
+		}
+	}
+	if action != "download-succeeded" && now.Before(state.Until) {
 		return ingestDeferred
 	}
 	if err != nil {
@@ -196,7 +214,10 @@ func controlDownload(dir, action string, input io.Reader, now time.Time, report 
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return state, err
 	}
-	return state, livenessErr
+	if livenessErr != nil {
+		return state, &livenessError{err: livenessErr}
+	}
+	return state, nil
 }
 
 func readDownloadBackoff(dir string) (downloadBackoff, error) {

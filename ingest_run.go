@@ -103,7 +103,7 @@ parsed:
 			r.probe = state.Probe
 			r.concurrency = 1
 			r.batch = 1
-			r.log("rate-limit recovery: one download probe, channel catalogue skipped")
+			r.log("rate-limit recovery: one download probe")
 		}
 		downloads, err = r.discover()
 		if err != nil {
@@ -154,16 +154,7 @@ parsed:
 				r.issue("download cooldown check failed: " + cooldown)
 			}
 		}
-		if !r.deferred {
-			state, readErr := readDownloadBackoff(r.state)
-			if readErr != nil {
-				r.issue("download cooldown check failed: " + readErr.Error())
-			} else if state.inRecoveryGrace(time.Now(), downloadRecoveryGrace) {
-				r.deferred = true
-				r.log("idle analysis: YouTube cooldown elapsed %s ago; freshness waits for the recovery probe",
-					time.Since(state.Until).Truncate(time.Second))
-			}
-		}
+		r.noteRecoveryGrace()
 		if !r.deferred {
 			r.checkStaleness(stamp)
 		}
@@ -198,8 +189,11 @@ parsed:
 		} else {
 			r.log("index refreshed")
 		}
-	} else if r.stage != downloadStage && !r.spendLimited && !r.deferred {
-		r.checkStaleness(stamp)
+	} else if r.stage != downloadStage && !r.spendLimited {
+		r.noteRecoveryGrace()
+		if !r.deferred {
+			r.checkStaleness(stamp)
+		}
 	}
 	if runRC != 0 && len(r.issues) == 0 {
 		r.issue(fmt.Sprintf("fan-out exited non-zero (rc=%d) with no per-video failure recorded", runRC))
@@ -382,8 +376,33 @@ func (r *ingestRun) waitForNetwork() error {
 }
 
 func (r *ingestRun) control(action string) (string, int) {
-	out, err := r.command(r.ytt, "ingest-control", action).CombinedOutput()
+	return r.controlInput(action, nil)
+}
+
+func (r *ingestRun) controlInput(action string, input io.Reader) (string, int) {
+	cmd := r.command(r.ytt, "ingest-control", action)
+	cmd.Stdin = input
+	out, err := cmd.CombinedOutput()
 	return strings.TrimRight(string(out), "\n"), ingestExitCode(err)
+}
+
+// noteRecoveryGrace keeps freshness quiet for the short interval after a
+// cooldown elapses. A probe that fails for a reason other than 429 has not
+// renewed the cooldown, and the idle path is not the only caller.
+func (r *ingestRun) noteRecoveryGrace() {
+	if r.deferred {
+		return
+	}
+	state, err := readDownloadBackoff(r.state)
+	if err != nil {
+		r.issue("download cooldown check failed: " + err.Error())
+		return
+	}
+	if state.inRecoveryGrace(time.Now(), downloadRecoveryGrace) {
+		r.deferred = true
+		r.log("idle analysis: YouTube cooldown elapsed %s ago; freshness waits for the recovery probe",
+			time.Since(state.Until).Truncate(time.Second))
+	}
 }
 
 func (r *ingestRun) log(format string, args ...any) {

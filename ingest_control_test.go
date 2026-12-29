@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -170,6 +171,20 @@ func TestMalformedLivenessPreservesCooldown(t *testing.T) {
 	}
 	if !got.Until.Equal(state.Until) {
 		t.Fatalf("persisted until = %s, want %s", got.Until, state.Until)
+	}
+}
+
+func TestControlExitReservesDeferralForAPersistedCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 29, 20, 0, 0, 0, time.UTC)
+	state := downloadBackoff{Until: now.Add(time.Hour), Delay: downloadBackoffMaximum}
+	if rc := controlExit("download-failure", now, state, errors.New("rename failed")); rc != 1 {
+		t.Fatalf("unpersisted cooldown rc = %d, want 1", rc)
+	}
+	if rc := controlExit("download-failure", now, state, &livenessError{err: errors.New("liveness stamp is not a positive unix time")}); rc != ingestDeferred {
+		t.Fatalf("persisted cooldown with a stamp warning rc = %d, want %d", rc, ingestDeferred)
+	}
+	if rc := controlExit("download-failure", now, state, nil); rc != ingestDeferred {
+		t.Fatalf("persisted cooldown rc = %d, want %d", rc, ingestDeferred)
 	}
 }
 

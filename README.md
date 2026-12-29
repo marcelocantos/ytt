@@ -154,12 +154,13 @@ genuine YouTube dead-ends are recorded: no captions (`TranscriptsDisabled` /
 `VideoUnavailable`. IO races (`No such file`), empty stderr, and timeouts
 retry on the next download tick and do not poison the ID. HTTP 429 stops
 the batch and pauses downloads for six hours, then twelve and at most
-twenty-four hours if throttling persists. The tick that resumes probes one video and does not walk the channel
-catalogue. It retries the video that was throttled, then one eligible
-local id (an interrupted download or a still-pending backfill entry;
-rejected, malformed and already-downloaded entries do not count), then
-one playlist listing, then channels only until one video is found. That
-probe is a single fetch. Workers and future ticks share the persisted
+twenty-four hours if throttling persists. The tick that resumes probes one video. It retries the video that was
+throttled, then one eligible local id (an interrupted download or a
+still-pending backfill entry; rejected, malformed and already-downloaded
+entries do not count), then one playlist listing. Channels are listed
+only when none of those yielded a video, and only until one downloadable
+video is found. A listing that itself returns HTTP 429 renews the
+cooldown and stops the tick. That probe is a single fetch. Workers and future ticks share the persisted
 cooldown; a successful probe resets it. A cooldown, and the 30 minutes
 after it elapses, does not raise the freshness alarm. A download stall
 of 48 hours does notify, and the next successful download notifies

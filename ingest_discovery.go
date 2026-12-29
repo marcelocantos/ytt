@@ -122,17 +122,17 @@ func (r *ingestRun) discover() ([]string, error) {
 			r.log("rate-limit recovery: no local id; one playlist listing")
 		}
 		playlist, err = r.discoverPlaylist(processed, rejected)
-		if err != nil {
+		if stopped, err := r.listingStopped(err); stopped || err != nil {
 			return nil, err
 		}
 		channelDir := filepath.Join(r.root, ".channels")
 		if !r.recovery {
-			if err := r.discoverChannels(channelDir, processed, rejected, false); err != nil {
+			if stopped, err := r.listingStopped(r.discoverChannels(channelDir, processed, rejected, false)); stopped || err != nil {
 				return nil, err
 			}
 		} else if !r.hasDownloadable(playlist, processed, rejected) {
 			r.log("rate-limit recovery: playlist has nothing to probe; listing channels until one video")
-			if err := r.discoverChannels(channelDir, processed, rejected, true); err != nil {
+			if stopped, err := r.listingStopped(r.discoverChannels(channelDir, processed, rejected, true)); stopped || err != nil {
 				return nil, err
 			}
 		}
@@ -250,9 +250,13 @@ func (r *ingestRun) discoverPlaylist(processed, rejected map[string]bool) ([]str
 	var pending []string
 	count := 0
 	if err != nil {
+		diag := commandDiagnostic(&stderr, err.Error())
+		if stop := r.stopIfRateLimited(diag); stop != nil {
+			return nil, stop
+		}
 		r.discoveryFailures++
 		r.issue(fmt.Sprintf("playlist enumeration FAILED (rc=%d); playlist skipped this run: %s",
-			ingestExitCode(err), commandDiagnostic(&stderr, err.Error())))
+			ingestExitCode(err), diag))
 	} else {
 		fmt.Fprint(r.stderr, stderr.String())
 		for _, line := range strings.Split(string(out), "\n") {
@@ -270,6 +274,30 @@ func (r *ingestRun) discoverPlaylist(processed, rejected map[string]bool) ([]str
 	}
 	r.log("playlist=%d pending=%d", count, len(pending))
 	return pending, nil
+}
+
+var errListingRateLimit = errors.New("listing rate limited")
+
+func (r *ingestRun) listingStopped(err error) (bool, error) {
+	if errors.Is(err, errListingRateLimit) {
+		return true, nil
+	}
+	return false, err
+}
+
+func (r *ingestRun) stopIfRateLimited(diagnostic string) error {
+	if !youtubeRateLimit.MatchString(diagnostic) {
+		return nil
+	}
+	out, rc := r.controlInput("download-failure", strings.NewReader(diagnostic))
+	if rc != 0 && rc != ingestDeferred {
+		return fmt.Errorf("could not persist download cooldown: %s", out)
+	}
+	r.deferred = true
+	if out != "" {
+		r.log("%s", out)
+	}
+	return errListingRateLimit
 }
 
 func (r *ingestRun) downloadable(id string, processed, rejected map[string]bool) bool {
@@ -340,7 +368,7 @@ func (r *ingestRun) discoverChannels(dir string, processed, rejected map[string]
 		if err := r.discoverChannel(filepath.Join(dir, handle), handle, feed, processed, rejected); err != nil {
 			return err
 		}
-		if stopAtFirst && len(r.feeds) > before {
+		if stopAtFirst && len(r.feeds) > before && r.hasDownloadable(r.feeds[before].ids, processed, rejected) {
 			return nil
 		}
 	}
@@ -430,6 +458,11 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 	})
 	if err != nil {
 		return fmt.Errorf("channel @%s: %w", handle, err)
+	}
+	if rc != 0 {
+		if stop := r.stopIfRateLimited(commandDiagnostic(&stderr, "")); stop != nil {
+			return stop
+		}
 	}
 	if rc == 0 {
 		fmt.Fprint(r.stderr, stderr.String())

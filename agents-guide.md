@@ -81,7 +81,8 @@ Agent tips:
     batch and persists a shared 6-hour cooldown, then 12 and at most 24 hours
     if throttling persists. The tick that resumes makes one fetch of one
     video: the throttled id, else one eligible local id, else one playlist
-    listing, else channels until one video. Deferred ticks do not raise the
+    listing, else channels until one downloadable video. A listing that
+    returns HTTP 429 renews the cooldown and stops the tick. Deferred ticks do not raise the
     freshness alarm. A stall of 48 hours notifies, and the download that
     ends it notifies recovery.
     Members-only
