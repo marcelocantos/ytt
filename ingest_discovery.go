@@ -96,7 +96,11 @@ func (r *ingestRun) discover() ([]string, error) {
 	var playlist []string
 	// Eligibility is the same predicate the download loop applies later.
 	// Counting a rejected or junk queue row as "local" would skip the
-	// playlist forever and then download nothing.
+	// playlist forever and then download nothing. A case-colliding id
+	// fails the same way, and must not take the one recovery slot.
+	if err := r.loadDirNames(); err != nil {
+		return nil, err
+	}
 	probe := r.recovery && r.downloadable(r.probe, processed, rejected)
 	local := false
 	if !probe {
@@ -162,9 +166,23 @@ func (r *ingestRun) discover() ([]string, error) {
 		seen[id] = true
 		if !ingestVideoID.MatchString(id) {
 			r.log("dropping junk id from queue: %s", id)
-		} else if !rejected[id] && !downloadComplete(filepath.Join(r.root, id)) {
-			downloads = append(downloads, id)
+			return
 		}
+		if rejected[id] || downloadComplete(filepath.Join(r.root, id)) {
+			return
+		}
+		// Drop this before the batch cap. Otherwise the one recovery probe
+		// is spent on an id the worker refuses, and the cooldown never clears.
+		foreign, err := r.foreignCandidate(id)
+		if err != nil {
+			r.log("could not tell whether %s names another video's directory: %v", id, err)
+			return
+		}
+		if foreign {
+			r.log("skipping %s; directory spelling belongs to another video", id)
+			return
+		}
+		downloads = append(downloads, id)
 	}
 	for _, id := range orphans {
 		add(id)
@@ -326,8 +344,36 @@ func (r *ingestRun) stopIfRateLimited(diagnostic string) error {
 	return errListingRateLimit
 }
 
+func (r *ingestRun) loadDirNames() error {
+	if r.dirNamesRead {
+		return nil
+	}
+	names, err := directoryNames(r.root)
+	if err != nil {
+		return err
+	}
+	r.dirNames = names
+	r.dirNamesRead = true
+	return nil
+}
+
+func (r *ingestRun) foreignCandidate(id string) (bool, error) {
+	if err := r.loadDirNames(); err != nil {
+		return false, err
+	}
+	return foreignName(r.root, id, r.dirNames)
+}
+
 func (r *ingestRun) downloadable(id string, processed, rejected map[string]bool) bool {
-	return ingestVideoID.MatchString(id) && !processed[id] && !rejected[id] && !downloadComplete(filepath.Join(r.root, id))
+	if !ingestVideoID.MatchString(id) || processed[id] || rejected[id] || downloadComplete(filepath.Join(r.root, id)) {
+		return false
+	}
+	foreign, err := r.foreignCandidate(id)
+	if err != nil {
+		r.log("could not tell whether %s names another video's directory: %v", id, err)
+		return false
+	}
+	return !foreign
 }
 
 func (r *ingestRun) hasDownloadable(ids []string, processed, rejected map[string]bool) bool {

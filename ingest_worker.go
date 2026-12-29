@@ -211,39 +211,45 @@ func (w *ingestWorker) lockDownload() (func(), error) {
 	return lockIngestDownload(w.root, w.id)
 }
 
+func directoryNames(parent string) (map[string]bool, error) {
+	f, err := os.Open(parent)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]bool{}, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	entries, err := f.Readdirnames(-1)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		names[entry] = true
+	}
+	return names, nil
+}
+
 // exactDirectoryEntry reports whether parent has an entry spelled name.
 // Lookup alone is not enough: a case-insensitive volume resolves a
 // different spelling to the same directory.
 func exactDirectoryEntry(parent, name string) (bool, error) {
-	f, err := os.Open(parent)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	defer f.Close()
-	names, err := f.Readdirnames(-1)
+	names, err := directoryNames(parent)
 	if err != nil {
 		return false, err
 	}
-	for _, entry := range names {
-		if entry == name {
-			return true, nil
-		}
-	}
-	return false, nil
+	return names[name], nil
 }
 
-// foreignDownloadDir reports that a lookup of id finds a directory whose
-// on-disk name is different. Removing or writing that directory would
-// destroy a different video.
-func foreignDownloadDir(root, id string) (bool, error) {
-	exact, err := exactDirectoryEntry(root, id)
-	if err != nil || exact {
-		return false, err
+// foreignName reports that a lookup of id finds a directory whose on-disk
+// name is different. Removing or writing that directory would destroy a
+// different video.
+func foreignName(root, id string, names map[string]bool) (bool, error) {
+	if names[id] {
+		return false, nil
 	}
-	_, err = os.Lstat(filepath.Join(root, id))
+	_, err := os.Lstat(filepath.Join(root, id))
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -251,6 +257,17 @@ func foreignDownloadDir(root, id string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// foreignDownloadDir reports that a lookup of id finds a directory whose
+// on-disk name is different. Removing or writing that directory would
+// destroy a different video.
+func foreignDownloadDir(root, id string) (bool, error) {
+	names, err := directoryNames(root)
+	if err != nil {
+		return false, err
+	}
+	return foreignName(root, id, names)
 }
 
 // removeRejectedIncomplete deletes a rejected directory only while holding

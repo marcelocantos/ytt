@@ -1001,6 +1001,67 @@ func TestReclaimDoesNotFollowADifferentCase(t *testing.T) {
 	}
 }
 
+func TestRecoverySkipsCaseCollisionBeforeBatchCap(t *testing.T) {
+	root := t.TempDir()
+	state := t.TempDir()
+	stored := "AbCdEfGhIjK"
+	queued := "abcdefghijk"
+	other := "REALID-----"
+	writeCompleteDownload(t, filepath.Join(root, stored), stored)
+	queue := filepath.Join(state, "backfill.ids")
+	if err := os.WriteFile(queue, []byte(queued+"\n"+other+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("YOUTUBE_INGEST_QUEUE", queue)
+	bin := t.TempDir()
+	writeFakeTimeout(t, bin)
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	logFile, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	var stderr bytes.Buffer
+	r := &ingestRun{
+		root: root, state: state, recovery: true, batch: 1,
+		logFile: logFile, stderr: &stderr,
+		playlist: "https://example.test/playlist?list=TEST",
+	}
+	foreign, err := foreignDownloadDir(root, queued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if foreign && r.downloadable(queued, map[string]bool{}, map[string]bool{}) {
+		t.Fatal("case-colliding id is still a recovery candidate")
+	}
+	got, err := r.discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.discoveryFailures != 0 {
+		t.Fatalf("recovery listed the catalogue: %s", stderr.String())
+	}
+	want := queued
+	if foreign {
+		want = other
+	}
+	if strings.Join(got, ",") != want {
+		t.Fatalf("recovery batch = %q, want %s (foreign=%v)", got, want, foreign)
+	}
+	r.batch = 0
+	all, err := r.discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if foreign {
+		if strings.Join(all, ",") != other {
+			t.Fatalf("uncapped recovery still queued the case collision: %q", all)
+		}
+	} else if strings.Join(all, ",") != queued+","+other {
+		t.Fatalf("case-sensitive queue = %q", all)
+	}
+}
+
 func TestFanoutDoesNotExportOrphanIDs(t *testing.T) {
 	if old, ok := os.LookupEnv("YOUTUBE_INGEST_ORPHAN_IDS"); ok {
 		t.Cleanup(func() { _ = os.Setenv("YOUTUBE_INGEST_ORPHAN_IDS", old) })

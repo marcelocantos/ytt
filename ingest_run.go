@@ -33,6 +33,8 @@ type ingestRun struct {
 	discoveryFailures             int
 	issues                        []string
 	feeds                         []channelFeed
+	dirNames                      map[string]bool
+	dirNamesRead                  bool
 	concurrency, analyzeWorkers   int
 	batch, watchdog, staleDays    int
 }
