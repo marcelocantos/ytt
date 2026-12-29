@@ -31,6 +31,10 @@ type ingestWorker struct {
 	root, dir, id, url string
 	ytt, timeout       string
 	logFile            *os.File
+	// ownsDir is set when this worker created the directory or removed an
+	// old orphan before fetching. A fresh directory left in place is
+	// someone else's download, and a failed fetch must not delete it.
+	ownsDir bool
 }
 
 func runIngestWorker(args []string, stderr io.Writer) int {
@@ -161,23 +165,44 @@ func (w *ingestWorker) failDownload(reason, detail string) int {
 	} else {
 		w.log("%s; not recording — retry next tick", detail)
 	}
+	if !w.ownsDir {
+		return 1
+	}
 	if err := os.RemoveAll(w.dir); err != nil {
 		w.log("could not remove incomplete download: %v", err)
 	}
 	return 1
 }
 
-// reclaimOrphan removes this id's incomplete directory only when the
-// parent sweep already decided it was old enough to retry. A fresh
-// directory rediscovered from a playlist, queue, or probe is left
-// alone, and an id whose worker never starts keeps its directory.
-func (w *ingestWorker) reclaimOrphan() error {
-	for id := range strings.SplitSeq(os.Getenv("YOUTUBE_INGEST_ORPHAN_IDS"), ",") {
-		if id == w.id {
-			return os.RemoveAll(w.dir)
-		}
+// reclaimOrphan removes this id's directory only when the sweep named
+// this id and the directory is still old enough. The age is checked
+// again here: an overlapping run may already have replaced it with a
+// new incomplete download.
+func (w *ingestWorker) reclaimOrphan() (bool, error) {
+	if !orphanIDListed(os.Getenv("YOUTUBE_INGEST_ORPHAN_IDS"), w.id) {
+		return false, nil
 	}
-	return nil
+	st, err := os.Stat(w.dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !st.IsDir() {
+		return false, nil
+	}
+	minutes, err := ingestEnvInt("YOUTUBE_INGEST_ORPHAN_MIN", 60)
+	if err != nil {
+		return false, err
+	}
+	if !orphanAgeElapsed(st.ModTime(), time.Now(), minutes) {
+		return false, nil
+	}
+	if err := os.RemoveAll(w.dir); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (w *ingestWorker) download() int {
@@ -194,10 +219,19 @@ func (w *ingestWorker) download() int {
 		w.log("already recorded undownloadable; skipping")
 		return 0
 	}
-	if err := w.reclaimOrphan(); err != nil {
+	existed := false
+	if _, err := os.Stat(w.dir); err == nil {
+		existed = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		w.log("could not stat download directory: %v", err)
+		return 1
+	}
+	removed, err := w.reclaimOrphan()
+	if err != nil {
 		w.log("could not remove incomplete download: %v", err)
 		return 1
 	}
+	w.ownsDir = !existed || removed
 	retries, err := ingestEnvInt("YOUTUBE_INGEST_FETCH_RETRIES", 3)
 	if err != nil {
 		w.log("%v", err)

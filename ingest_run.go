@@ -127,8 +127,13 @@ parsed:
 		// start the staleness clock and hide a pipeline that has never run.
 		if _, err := os.Stat(stamp); errors.Is(err, os.ErrNotExist) {
 			r.log("dry run: no liveness stamp at %s", stamp)
-		} else if !r.deferred {
-			r.checkStaleness(stamp)
+		} else {
+			// Analyze-only dry-run never reaches a download listing, so a
+			// cooldown already on disk has not set r.deferred yet.
+			r.noteRecoveryGrace()
+			if !r.deferred {
+				r.checkStaleness(stamp)
+			}
 		}
 		if len(downloads) > 0 {
 			fmt.Fprintln(stdout, "# download\n"+strings.Join(downloads, "\n"))

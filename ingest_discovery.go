@@ -209,14 +209,17 @@ func (r *ingestRun) sweepOrphans(processed, rejected map[string]bool) ([]string,
 		if err != nil || !st.IsDir() || downloadComplete(path) {
 			continue
 		}
+		if !ingestVideoID.MatchString(id) {
+			continue
+		}
 		if !rejected[id] {
-			if minutes > 0 && int64(now.Sub(st.ModTime())/time.Minute) < int64(minutes) {
+			if !orphanAgeElapsed(st.ModTime(), now, minutes) {
 				continue
 			}
 			orphans = append(orphans, id)
-			// The worker that actually starts this id removes the directory.
-			// Deleting the whole batch first drops every later orphan when
-			// the first download is rate-limited and xargs stops.
+			// The worker that starts this id removes the directory, after
+			// checking the age again. Only a real video id is recorded, so
+			// a comma in some other name cannot authorize a deletion.
 			r.orphanIDs[id] = true
 			continue
 		}
@@ -229,15 +232,39 @@ func (r *ingestRun) sweepOrphans(processed, rejected map[string]bool) ([]string,
 	return orphans, nil
 }
 
-func (r *ingestRun) orphanList() string {
-	if len(r.orphanIDs) == 0 {
-		return ""
+// orphanAgeElapsed reports whether an incomplete directory is old enough
+// to retry. A non-positive threshold retries every directory.
+func orphanAgeElapsed(mod, now time.Time, minutes int) bool {
+	if minutes <= 0 {
+		return true
 	}
-	ids := make([]string, 0, len(r.orphanIDs))
-	for id := range r.orphanIDs {
-		ids = append(ids, id)
+	return int64(now.Sub(mod)/time.Minute) >= int64(minutes)
+}
+
+// orphanIDListed reports whether id is one whole token of the worker's
+// orphan list. Tokens that are not video ids never match.
+func orphanIDListed(list, id string) bool {
+	if !ingestVideoID.MatchString(id) {
+		return false
 	}
-	sort.Strings(ids)
+	for token := range strings.SplitSeq(list, ",") {
+		if token == id {
+			return true
+		}
+	}
+	return false
+}
+
+// orphanList is the orphan ids this batch will actually start. The rest
+// of the backlog stays out of the environment so a long queue cannot
+// exceed the execution argument limit.
+func (r *ingestRun) orphanList(selected []string) string {
+	var ids []string
+	for _, id := range selected {
+		if r.orphanIDs[id] && ingestVideoID.MatchString(id) {
+			ids = append(ids, id)
+		}
+	}
 	return strings.Join(ids, ",")
 }
 

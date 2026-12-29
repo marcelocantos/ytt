@@ -771,6 +771,63 @@ func mustRead(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
+func TestOrphanListIsValidSelectedIDsAndAgeIsRechecked(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("YOUTUBE_INGEST_ORPHAN_MIN", "60")
+	old := time.Now().Add(-2 * time.Hour)
+	for _, name := range []string{"junk,FRESHID----", "OLDORPHAN--"} {
+		path := filepath.Join(root, name)
+		if err := os.Mkdir(path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fresh := filepath.Join(root, "FRESHID----")
+	if err := os.Mkdir(fresh, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := &ingestRun{root: root}
+	got, err := r.sweepOrphans(map[string]bool{}, map[string]bool{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "OLDORPHAN--" {
+		t.Fatalf("sweep ids = %q", got)
+	}
+	if r.orphanList([]string{"FRESHID----", "PROBEID----"}) != "" {
+		t.Fatalf("unselected or fresh ids leaked: %q", r.orphanList([]string{"FRESHID----", "PROBEID----"}))
+	}
+	for i := range 5000 {
+		r.orphanIDs[fmt.Sprintf("X%010d", i)] = true
+	}
+	if r.orphanList([]string{"OLDORPHAN--"}) != "OLDORPHAN--" {
+		t.Fatalf("batch orphan list = %q", r.orphanList([]string{"OLDORPHAN--"}))
+	}
+
+	t.Setenv("YOUTUBE_INGEST_ORPHAN_IDS", "junk,FRESHID----")
+	logFile, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	w := &ingestWorker{root: root, dir: fresh, id: "FRESHID----", logFile: logFile}
+	removed, err := w.reclaimOrphan()
+	if err != nil || removed {
+		t.Fatalf("fresh directory reclaimed via a comma name: removed=%v err=%v", removed, err)
+	}
+	if err := os.WriteFile(filepath.Join(fresh, "marker"), []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rc := w.failDownload("mock failure", "mock failure"); rc != 1 {
+		t.Fatalf("failDownload rc = %d", rc)
+	}
+	if _, err := os.Stat(filepath.Join(fresh, "marker")); err != nil {
+		t.Fatalf("failed fetch deleted a fresh directory: %v", err)
+	}
+}
+
 func TestChannelRateLimitDoesNotHideLedgerFailure(t *testing.T) {
 	root := t.TempDir()
 	bin := t.TempDir()

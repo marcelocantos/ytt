@@ -907,6 +907,18 @@ EOF
     [ -s "$ROOT/FRESHID----/.transcript/transcript.json" ]
 }
 
+@test "a failed fetch leaves a fresh incomplete directory in place" {
+    mkdir -p "$ROOT/FRESHID----"
+    printf 'keep\n' > "$ROOT/FRESHID----/marker"
+    export YOUTUBE_INGEST_ORPHAN_MIN=60
+    export MOCK_YTT_FAIL="FRESHID----"
+    set_playlist "FRESHID----"
+
+    run_ingest --download
+
+    [ -f "$ROOT/FRESHID----/marker" ]
+}
+
 @test "a playlist 429 leaves an unselected orphan directory in place" {
     mkdir -p "$ROOT/ORPHANKEEP-" "$ROOT/REJECTED---"
     printf 'junk\n' > "$ROOT/ORPHANKEEP-/meta.json"
@@ -945,6 +957,34 @@ EOF
     [[ "$output" != *"channel @"* ]] || false
     cmp "$BATS_TEST_TMPDIR/backoff.before" "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
     ! grep -q "ytt-ingest-download-stall" "$BLURTER_LOG" || false
+}
+
+@test "dry-run analysis stays quiet during a download cooldown" {
+    channels_with "@quietchan"
+    set_last_ingest_days_ago 15
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now + 3600 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --analyze --dry-run
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"YouTube download deferred until"* ]] || false
+    [[ "$output" != *"nothing ingested for"* ]] || false
+}
+
+@test "dry-run analysis stays quiet during recovery grace" {
+    channels_with "@quietchan"
+    set_last_ingest_days_ago 15
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --analyze --dry-run
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"freshness waits for the recovery probe"* ]] || false
+    [[ "$output" != *"nothing ingested for"* ]] || false
 }
 
 @test "a playlist listing that exits 0 with HTTP 429 still stops discovery" {

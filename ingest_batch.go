@@ -35,8 +35,8 @@ func (r *ingestRun) fanout(stage string, workers int, ids []string) int {
 			// the rate-limit budget the cooldown exists to protect.
 			cmd.Env = replaceEnv(cmd.Env, "YOUTUBE_INGEST_FETCH_RETRIES", "1")
 		}
-		if ids := r.orphanList(); ids != "" {
-			cmd.Env = replaceEnv(cmd.Env, "YOUTUBE_INGEST_ORPHAN_IDS", ids)
+		if listed := r.orphanList(ids); listed != "" {
+			cmd.Env = replaceEnv(cmd.Env, "YOUTUBE_INGEST_ORPHAN_IDS", listed)
 		}
 	}
 	cmd.Stdin = strings.NewReader(strings.Join(ids, "\n") + "\n")
