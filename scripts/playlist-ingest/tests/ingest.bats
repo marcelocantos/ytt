@@ -917,6 +917,9 @@ EOF
     run_ingest --download
 
     [ -f "$ROOT/FRESHID----/marker" ]
+    grep -F -q '[FRESHID----] download start' "$ROOT/.ingest.log"
+    grep -F -q 'forced failure for FRESHID----' "$ROOT/.ingest.log"
+    [ ! -s "$ROOT/FRESHID----/.transcript/transcript.json" ]
 }
 
 @test "a playlist 429 leaves an unselected orphan directory in place" {

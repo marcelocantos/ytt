@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -771,11 +772,14 @@ func mustRead(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func TestOrphanListIsValidSelectedIDsAndAgeIsRechecked(t *testing.T) {
+func TestReclaimUsesAgeNotAnEnvListAndKeepsAFinishedDownload(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("YOUTUBE_INGEST_ORPHAN_MIN", "60")
+	// A hostile or huge list must not authorize deletion, and it must not
+	// be required either. The directory's own age is the predicate.
+	t.Setenv("YOUTUBE_INGEST_ORPHAN_IDS", "junk,FRESHID----,"+strings.Repeat("X", 200000))
 	old := time.Now().Add(-2 * time.Hour)
-	for _, name := range []string{"junk,FRESHID----", "OLDORPHAN--"} {
+	for _, name := range []string{"junk,FRESHID----", "OLDORPHAN--", "PROCESSED--"} {
 		path := filepath.Join(root, name)
 		if err := os.Mkdir(path, 0o755); err != nil {
 			t.Fatal(err)
@@ -788,43 +792,125 @@ func TestOrphanListIsValidSelectedIDsAndAgeIsRechecked(t *testing.T) {
 	if err := os.Mkdir(fresh, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, ".processed"), []byte("PROCESSED--\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	r := &ingestRun{root: root}
-	got, err := r.sweepOrphans(map[string]bool{}, map[string]bool{})
+	got, err := r.sweepOrphans(map[string]bool{"PROCESSED--": true}, map[string]bool{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Join(got, ",") != "OLDORPHAN--" {
 		t.Fatalf("sweep ids = %q", got)
 	}
-	if r.orphanList([]string{"FRESHID----", "PROBEID----"}) != "" {
-		t.Fatalf("unselected or fresh ids leaked: %q", r.orphanList([]string{"FRESHID----", "PROBEID----"}))
-	}
-	for i := range 5000 {
-		r.orphanIDs[fmt.Sprintf("X%010d", i)] = true
-	}
-	if r.orphanList([]string{"OLDORPHAN--"}) != "OLDORPHAN--" {
-		t.Fatalf("batch orphan list = %q", r.orphanList([]string{"OLDORPHAN--"}))
-	}
 
-	t.Setenv("YOUTUBE_INGEST_ORPHAN_IDS", "junk,FRESHID----")
 	logFile, err := os.Create(filepath.Join(root, "log"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer logFile.Close()
-	w := &ingestWorker{root: root, dir: fresh, id: "FRESHID----", logFile: logFile}
-	removed, err := w.reclaimOrphan()
-	if err != nil || removed {
-		t.Fatalf("fresh directory reclaimed via a comma name: removed=%v err=%v", removed, err)
+	freshWorker := &ingestWorker{root: root, dir: fresh, id: "FRESHID----", logFile: logFile}
+	if removed, err := freshWorker.reclaimOrphan(); err != nil || removed {
+		t.Fatalf("fresh directory reclaimed: removed=%v err=%v", removed, err)
 	}
+	processed := &ingestWorker{root: root, dir: filepath.Join(root, "PROCESSED--"), id: "PROCESSED--", logFile: logFile}
+	if removed, err := processed.reclaimOrphan(); err != nil || removed {
+		t.Fatalf("processed directory reclaimed: removed=%v err=%v", removed, err)
+	}
+	oldWorker := &ingestWorker{root: root, dir: filepath.Join(root, "OLDORPHAN--"), id: "OLDORPHAN--", logFile: logFile}
+	if removed, err := oldWorker.reclaimOrphan(); err != nil || !removed {
+		t.Fatalf("old orphan kept despite its age: removed=%v err=%v", removed, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "OLDORPHAN--")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old orphan still present: %v", err)
+	}
+
 	if err := os.WriteFile(filepath.Join(fresh, "marker"), []byte("keep\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if rc := w.failDownload("mock failure", "mock failure"); rc != 1 {
+	if rc := freshWorker.failDownload("mock failure", "mock failure"); rc != 1 {
 		t.Fatalf("failDownload rc = %d", rc)
 	}
 	if _, err := os.Stat(filepath.Join(fresh, "marker")); err != nil {
 		t.Fatalf("failed fetch deleted a fresh directory: %v", err)
+	}
+
+	done := filepath.Join(root, "DONEID-----")
+	if err := os.MkdirAll(filepath.Join(done, ".transcript"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(done, ".transcript", "transcript.json"), []byte(`{"video_id":"DONEID-----"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(done, "meta.json"), []byte(`{"title":"T","id":"DONEID-----"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	owner := &ingestWorker{root: root, dir: done, id: "DONEID-----", logFile: logFile, ownsDir: true}
+	if rc := owner.failDownload("mock failure", "mock failure"); rc != 1 {
+		t.Fatalf("failDownload rc = %d", rc)
+	}
+	if !downloadComplete(done) {
+		t.Fatal("failed fetch deleted a download that had already finished")
+	}
+}
+
+func TestDownloadLockSerializesOneVideo(t *testing.T) {
+	root := t.TempDir()
+	logFile, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	w := &ingestWorker{root: root, id: "LOCKID-----", dir: filepath.Join(root, "LOCKID-----"), logFile: logFile}
+	unlock, err := w.lockDownload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(filepath.Join(root, ".download-locks", "LOCKID-----"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("second lock = %v, want EWOULDBLOCK", err)
+	}
+	unlock()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("lock after unlock: %v", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFanoutDoesNotExportOrphanIDs(t *testing.T) {
+	if old, ok := os.LookupEnv("YOUTUBE_INGEST_ORPHAN_IDS"); ok {
+		t.Cleanup(func() { _ = os.Setenv("YOUTUBE_INGEST_ORPHAN_IDS", old) })
+	}
+	if err := os.Unsetenv("YOUTUBE_INGEST_ORPHAN_IDS"); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	bin := t.TempDir()
+	seen := filepath.Join(bin, "orphan-env")
+	writeFakeTimeout(t, bin)
+	writeFake(t, bin, "xargs", "#!/bin/sh\nif [ -n \"${YOUTUBE_INGEST_ORPHAN_IDS+x}\" ]; then echo set; else echo unset; fi > "+shellQuote(seen)+"\ncat >/dev/null\nexit 0\n")
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	logFile, err := os.Create(filepath.Join(root, "log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	r := &ingestRun{
+		root: root, ytt: "ytt", timeout: filepath.Join(bin, "timeout"),
+		logFile: logFile, stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{},
+		recovery: true, concurrency: 1, watchdog: 30,
+	}
+	if rc := r.fanout(downloadStage, 1, []string{"OLDORPHAN--"}); rc != 0 {
+		t.Fatalf("fanout rc = %d", rc)
+	}
+	if got := mustRead(seen); got != "unset" {
+		t.Fatalf("YOUTUBE_INGEST_ORPHAN_IDS in fan-out environment: %q", got)
 	}
 }
 

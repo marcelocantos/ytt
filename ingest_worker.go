@@ -165,7 +165,9 @@ func (w *ingestWorker) failDownload(reason, detail string) int {
 	} else {
 		w.log("%s; not recording — retry next tick", detail)
 	}
-	if !w.ownsDir {
+	// A download that finished while this worker waited belongs to the
+	// worker that finished it, even if ownsDir was set on an earlier attempt.
+	if !w.ownsDir || downloadComplete(w.dir) {
 		return 1
 	}
 	if err := os.RemoveAll(w.dir); err != nil {
@@ -174,12 +176,40 @@ func (w *ingestWorker) failDownload(reason, detail string) int {
 	return 1
 }
 
-// reclaimOrphan removes this id's directory only when the sweep named
-// this id and the directory is still old enough. The age is checked
-// again here: an overlapping run may already have replaced it with a
-// new incomplete download.
+// lockDownload serializes every worker for this video id. The age check
+// and the removal have to be one critical section, and the lock has to
+// cover later retries: otherwise a second worker can delete the directory
+// the first worker just created, or the first can delete a download the
+// second has completed.
+func (w *ingestWorker) lockDownload() (func(), error) {
+	dir := filepath.Join(w.root, ".download-locks")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, w.id), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, nil
+}
+
+// reclaimOrphan removes an old incomplete directory that is still waiting
+// to be retried. The caller holds the per-video lock. A fresh directory,
+// a processed id, and a finished download are left alone. Nothing is read
+// from the environment, so the backlog cannot be limited by it.
 func (w *ingestWorker) reclaimOrphan() (bool, error) {
-	if !orphanIDListed(os.Getenv("YOUTUBE_INGEST_ORPHAN_IDS"), w.id) {
+	processed, err := readIngestSet(filepath.Join(w.root, ".processed"))
+	if err != nil {
+		return false, err
+	}
+	if processed[w.id] {
 		return false, nil
 	}
 	st, err := os.Stat(w.dir)
@@ -189,7 +219,7 @@ func (w *ingestWorker) reclaimOrphan() (bool, error) {
 		}
 		return false, err
 	}
-	if !st.IsDir() {
+	if !st.IsDir() || downloadComplete(w.dir) {
 		return false, nil
 	}
 	minutes, err := ingestEnvInt("YOUTUBE_INGEST_ORPHAN_MIN", 60)
@@ -206,6 +236,12 @@ func (w *ingestWorker) reclaimOrphan() (bool, error) {
 }
 
 func (w *ingestWorker) download() int {
+	unlock, err := w.lockDownload()
+	if err != nil {
+		w.log("could not lock download: %v", err)
+		return 1
+	}
+	defer unlock()
 	if downloadComplete(w.dir) {
 		w.log("already downloaded")
 		return 0
