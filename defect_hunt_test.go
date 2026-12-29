@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -768,6 +769,39 @@ func mustRead(path string) string {
 		return err.Error()
 	}
 	return strings.TrimSpace(string(b))
+}
+
+func TestChannelRateLimitDoesNotHideLedgerFailure(t *testing.T) {
+	root := t.TempDir()
+	bin := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".download-failed"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeTimeout(t, bin)
+	writeFake(t, bin, "yt-dlp", "#!/bin/sh\necho 'ERROR: HTTP Error 429: Too Many Requests' >&2\nprintf 'MEMONLY----\\tsubscriber_only\\n'\nexit 0\n")
+	seen := filepath.Join(bin, "control-stdin")
+	writeFake(t, bin, "ytt", "#!/bin/sh\ncat > "+shellQuote(seen)+"\necho 'YouTube download deferred until later'\nexit 75\n")
+	t.Setenv("PATH", bin+":/usr/bin:/bin")
+	logFile, err := os.Create(filepath.Join(root, ".ingest.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	var stderr bytes.Buffer
+	r := &ingestRun{
+		root:    root,
+		ytt:     filepath.Join(bin, "ytt"),
+		timeout: filepath.Join(bin, "timeout"),
+		logFile: logFile,
+		stderr:  &stderr,
+	}
+	err = r.discoverChannel(filepath.Join(root, ".channels", "h"), "h", "https://www.youtube.com/@h/videos", map[string]bool{}, map[string]bool{})
+	if err == nil || errors.Is(err, errListingRateLimit) || !strings.Contains(err.Error(), ".download-failed") {
+		t.Fatalf("ledger failure hidden: %v\n%s", err, stderr.String())
+	}
+	if _, statErr := os.Stat(seen); statErr != nil {
+		t.Fatalf("cooldown was not recorded: %v", statErr)
+	}
 }
 
 func writeFake(t *testing.T, dir, name, body string) {

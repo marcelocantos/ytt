@@ -876,6 +876,37 @@ EOF
     [ -s "$ROOT/CHANB------/.transcript/transcript.json" ]
 }
 
+@test "a rate limit on the first orphan leaves the next orphan directory in place" {
+    mkdir -p "$ROOT/ORPHANA----" "$ROOT/ORPHANB----"
+    printf 'junk\n' > "$ROOT/ORPHANA----/meta.json"
+    printf 'junk\n' > "$ROOT/ORPHANB----/meta.json"
+    set_playlist ""
+    export YOUTUBE_INGEST_CONCURRENCY=1
+    export MOCK_YTT_RATE_LIMIT="ORPHANA----,ORPHANB----"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"downloads deferred after YouTube throttling"* ]] || false
+    remaining=0
+    if [ -f "$ROOT/ORPHANA----/meta.json" ]; then remaining=$((remaining + 1)); fi
+    if [ -f "$ROOT/ORPHANB----/meta.json" ]; then remaining=$((remaining + 1)); fi
+    [ "$remaining" -eq 1 ]
+}
+
+@test "a fresh incomplete directory rediscovered from the playlist is not deleted" {
+    mkdir -p "$ROOT/FRESHID----"
+    printf 'keep\n' > "$ROOT/FRESHID----/marker"
+    export YOUTUBE_INGEST_ORPHAN_MIN=60
+    set_playlist "FRESHID----"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [ -f "$ROOT/FRESHID----/marker" ]
+    [ -s "$ROOT/FRESHID----/.transcript/transcript.json" ]
+}
+
 @test "a playlist 429 leaves an unselected orphan directory in place" {
     mkdir -p "$ROOT/ORPHANKEEP-" "$ROOT/REJECTED---"
     printf 'junk\n' > "$ROOT/ORPHANKEEP-/meta.json"
@@ -899,7 +930,7 @@ EOF
     channels_with "@a"
     set_channel a "CHANA------"
     set_playlist ""
-    set_last_ingest_days_ago 3
+    set_last_ingest_days_ago 15
     mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
     jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
         > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
@@ -910,6 +941,7 @@ EOF
 
     [ "$status" -eq 0 ]
     [[ "$output" == *"dry run: would defer downloads after a listing rate limit"* ]] || false
+    [[ "$output" != *"nothing ingested for"* ]] || false
     [[ "$output" != *"channel @"* ]] || false
     cmp "$BATS_TEST_TMPDIR/backoff.before" "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
     ! grep -q "ytt-ingest-download-stall" "$BLURTER_LOG" || false

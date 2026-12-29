@@ -138,9 +138,6 @@ func (r *ingestRun) discover() ([]string, error) {
 		}
 	}
 	if probe {
-		if err := r.reclaimSelectedOrphans([]string{r.probe}); err != nil {
-			return nil, err
-		}
 		return []string{r.probe}, nil
 	}
 
@@ -187,9 +184,6 @@ func (r *ingestRun) discover() ([]string, error) {
 		r.log("download batch cap: taking %d of %d pending fetches", r.batch, len(downloads))
 		downloads = downloads[:r.batch]
 	}
-	if err := r.reclaimSelectedOrphans(downloads); err != nil {
-		return nil, err
-	}
 	return downloads, nil
 }
 
@@ -204,6 +198,7 @@ func (r *ingestRun) sweepOrphans(processed, rejected map[string]bool) ([]string,
 	}
 	now := time.Now()
 	var orphans []string
+	r.orphanIDs = map[string]bool{}
 	for _, entry := range entries {
 		id := entry.Name()
 		if strings.HasPrefix(id, ".") || processed[id] {
@@ -219,8 +214,10 @@ func (r *ingestRun) sweepOrphans(processed, rejected map[string]bool) ([]string,
 				continue
 			}
 			orphans = append(orphans, id)
-			// Keep the directory until this id is selected. A listing that
-			// stops, or a batch cap, would otherwise discard the only copy.
+			// The worker that actually starts this id removes the directory.
+			// Deleting the whole batch first drops every later orphan when
+			// the first download is rate-limited and xargs stops.
+			r.orphanIDs[id] = true
 			continue
 		}
 		if !r.dry {
@@ -232,29 +229,16 @@ func (r *ingestRun) sweepOrphans(processed, rejected map[string]bool) ([]string,
 	return orphans, nil
 }
 
-// reclaimSelectedOrphans removes an incomplete directory only once its id
-// is in this run's download batch, so the retry starts from an empty dir.
-func (r *ingestRun) reclaimSelectedOrphans(selected []string) error {
-	if r.dry {
-		return nil
+func (r *ingestRun) orphanList() string {
+	if len(r.orphanIDs) == 0 {
+		return ""
 	}
-	for _, id := range selected {
-		path := filepath.Join(r.root, id)
-		st, err := os.Stat(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			return err
-		}
-		if !st.IsDir() || downloadComplete(path) {
-			continue
-		}
-		if err := os.RemoveAll(path); err != nil {
-			return err
-		}
+	ids := make([]string, 0, len(r.orphanIDs))
+	for id := range r.orphanIDs {
+		ids = append(ids, id)
 	}
-	return nil
+	sort.Strings(ids)
+	return strings.Join(ids, ",")
 }
 
 func (r *ingestRun) listingID(line string, rejected map[string]bool) (string, error) {
@@ -504,12 +488,18 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 		return false, nil
 	})
 	// An intentional early stop returns 0, and a 429 can exit 0. The
-	// diagnostic decides, not the status.
-	if stop := r.stopIfRateLimited(commandDiagnostic(&stderr, "")); stop != nil {
-		return stop
-	}
+	// diagnostic decides, not the status. A local failure, such as the
+	// rejection ledger not being written, stays visible: a 429 must not
+	// turn it into a quiet deferral.
+	stop := r.stopIfRateLimited(commandDiagnostic(&stderr, ""))
 	if err != nil {
+		if stop != nil && !errors.Is(stop, errListingRateLimit) {
+			return fmt.Errorf("channel @%s: %v; %w", handle, stop, err)
+		}
 		return fmt.Errorf("channel @%s: %w", handle, err)
+	}
+	if stop != nil {
+		return stop
 	}
 	if rc == 0 {
 		fmt.Fprint(r.stderr, stderr.String())

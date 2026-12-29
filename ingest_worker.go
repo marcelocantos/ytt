@@ -167,6 +167,19 @@ func (w *ingestWorker) failDownload(reason, detail string) int {
 	return 1
 }
 
+// reclaimOrphan removes this id's incomplete directory only when the
+// parent sweep already decided it was old enough to retry. A fresh
+// directory rediscovered from a playlist, queue, or probe is left
+// alone, and an id whose worker never starts keeps its directory.
+func (w *ingestWorker) reclaimOrphan() error {
+	for id := range strings.SplitSeq(os.Getenv("YOUTUBE_INGEST_ORPHAN_IDS"), ",") {
+		if id == w.id {
+			return os.RemoveAll(w.dir)
+		}
+	}
+	return nil
+}
+
 func (w *ingestWorker) download() int {
 	if downloadComplete(w.dir) {
 		w.log("already downloaded")
@@ -180,6 +193,10 @@ func (w *ingestWorker) download() int {
 	if rejected[w.id] {
 		w.log("already recorded undownloadable; skipping")
 		return 0
+	}
+	if err := w.reclaimOrphan(); err != nil {
+		w.log("could not remove incomplete download: %v", err)
+		return 1
 	}
 	retries, err := ingestEnvInt("YOUTUBE_INGEST_FETCH_RETRIES", 3)
 	if err != nil {

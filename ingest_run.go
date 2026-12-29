@@ -33,6 +33,7 @@ type ingestRun struct {
 	discoveryFailures             int
 	issues                        []string
 	feeds                         []channelFeed
+	orphanIDs                     map[string]bool
 	concurrency, analyzeWorkers   int
 	batch, watchdog, staleDays    int
 }
@@ -126,7 +127,7 @@ parsed:
 		// start the staleness clock and hide a pipeline that has never run.
 		if _, err := os.Stat(stamp); errors.Is(err, os.ErrNotExist) {
 			r.log("dry run: no liveness stamp at %s", stamp)
-		} else {
+		} else if !r.deferred {
 			r.checkStaleness(stamp)
 		}
 		if len(downloads) > 0 {
