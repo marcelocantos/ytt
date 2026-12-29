@@ -71,13 +71,17 @@ Agent tips:
   - Unhealthy scheduled runs report events to blurter; ytt does not send
     Slack DMs or banners itself. A run that ingests nothing for
     $YOUTUBE_INGEST_STALE_DAYS while channels are tracked is itself
-    treated as a failure. Use `--dry-run` to inspect the resolved config
+    treated as a failure, except during a YouTube download cooldown and
+    for 30 minutes after it elapses (the recovery probe's gap). Use
+    `--dry-run` to inspect the resolved config
     and pending queue without fetching or spending.
   - `$ROOT/.download-failed` records only genuine YouTube dead-ends (no
     captions, members-only, private/unavailable). Transient IO, empty
     stderr and timeouts retry and do not poison the ID. HTTP 429 stops the
     batch and persists a shared 6-hour cooldown, then 12 and at most 24 hours
-    if throttling persists. Deferred ticks emit no problem or recovery.
+    if throttling persists. The tick that resumes probes one video and skips
+    the channel catalogue until that probe succeeds. Deferred ticks emit no
+    problem or recovery.
     Members-only
     (`subscriber_only` and kin) is skipped at listing so it never takes a
     paced download slot.

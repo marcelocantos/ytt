@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,7 +24,11 @@ const (
 	downloadBackoffInitial = 6 * time.Hour
 	downloadBackoffMaximum = 24 * time.Hour
 	downloadStallThreshold = 48 * time.Hour
-	downloadStallKey       = "ytt-ingest-download-stall"
+	// Long enough for the download job to notice an elapsed cooldown and
+	// run its one probe. Longer than this, a missing probe is a stalled
+	// pipeline again.
+	downloadRecoveryGrace = 30 * time.Minute
+	downloadStallKey      = "ytt-ingest-download-stall"
 )
 
 func ingestRoot() (string, error) {
@@ -129,10 +134,22 @@ func controlDownload(dir, action string, input io.Reader, now time.Time, report 
 		}
 	} else {
 		if limited && !active {
+			adopted := previous.Delay > 0 && previous.Since.IsZero()
 			state.Delay = min(max(state.Delay*2, downloadBackoffInitial), downloadBackoffMaximum)
 			state.Until = now.Add(state.Delay)
 			if state.Since.IsZero() {
 				state.Since = now
+				// A binary that did not store Since rewrote this file on
+				// every cooldown. A renewal of that record is already a
+				// stall; date it from the last successful ingest.
+				if adopted {
+					if stamp := readLivenessUnix(filepath.Join(dir, "last-ingest")); stamp > 0 {
+						started := time.Unix(stamp, 0)
+						if now.Sub(started) >= downloadStallThreshold {
+							state.Since = started
+						}
+					}
+				}
 			}
 		}
 		if now.Before(state.Until) && state.Delay > downloadBackoffInitial &&
@@ -164,6 +181,49 @@ func controlDownload(dir, action string, input io.Reader, now time.Time, report 
 		return state, err
 	}
 	return state, nil
+}
+
+func readDownloadBackoff(dir string) (downloadBackoff, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "download-backoff.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return downloadBackoff{}, nil
+	}
+	if err != nil {
+		return downloadBackoff{}, err
+	}
+	var state downloadBackoff
+	if err := json.Unmarshal(data, &state); err != nil {
+		return downloadBackoff{}, fmt.Errorf("reading cooldown: %w", err)
+	}
+	return state, nil
+}
+
+// resumeProbe is a cooldown that has elapsed without a successful download.
+// The file stays until that success, so Delay remains set after Until.
+func (s downloadBackoff) resumeProbe(now time.Time) bool {
+	return s.Delay > 0 && !now.Before(s.Until)
+}
+
+// inRecoveryGrace is the short interval after Until in which the download
+// job has not yet recorded the next probe. Freshness must not call that
+// gap a healthy pipeline that produced nothing.
+func (s downloadBackoff) inRecoveryGrace(now time.Time, grace time.Duration) bool {
+	if s.Delay <= 0 || grace <= 0 || !now.After(s.Until) {
+		return false
+	}
+	return now.Sub(s.Until) < grace
+}
+
+func readLivenessUnix(path string) int64 {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	stamp, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	if err != nil || stamp <= 0 {
+		return 0
+	}
+	return stamp
 }
 
 func reportDownloadStall(recovered bool) error {

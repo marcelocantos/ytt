@@ -77,10 +77,6 @@ func (r *ingestRun) discover() ([]string, error) {
 	if len(orphans) > 0 {
 		r.log("orphan dirs from failed prior runs (queued for retry): %s", strings.Join(orphans, " "))
 	}
-	playlist, err := r.discoverPlaylist(processed, rejected)
-	if err != nil {
-		return nil, err
-	}
 	queuePath := ingestEnv("YOUTUBE_INGEST_QUEUE", filepath.Join(r.state, "backfill.ids"))
 	var queue []string
 	if isRegularFile(queuePath) {
@@ -97,9 +93,25 @@ func (r *ingestRun) discover() ([]string, error) {
 		}
 		r.log("queue=%s pending=%d", queuePath, len(queue))
 	}
-	channelDir := filepath.Join(r.root, ".channels")
-	if err := r.discoverChannels(channelDir, processed, rejected); err != nil {
-		return nil, err
+	var playlist []string
+	local := len(orphans) > 0 || len(queue) > 0
+	switch {
+	case r.recovery && local:
+		r.log("rate-limit recovery: probing a local id, skipping the YouTube catalogue")
+	default:
+		if r.recovery {
+			r.log("rate-limit recovery: no local id; one playlist listing, channel catalogue skipped")
+		}
+		playlist, err = r.discoverPlaylist(processed, rejected)
+		if err != nil {
+			return nil, err
+		}
+		if !r.recovery {
+			channelDir := filepath.Join(r.root, ".channels")
+			if err := r.discoverChannels(channelDir, processed, rejected); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	sources := [][]string{playlist, queue}

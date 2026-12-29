@@ -154,10 +154,15 @@ genuine YouTube dead-ends are recorded: no captions (`TranscriptsDisabled` /
 `VideoUnavailable`. IO races (`No such file`), empty stderr, and timeouts
 retry on the next download tick and do not poison the ID. HTTP 429 stops
 the batch and pauses downloads for six hours, then twelve and at most
-twenty-four hours if throttling persists. Workers and future ticks share
-the persisted cooldown; a successful resumed batch resets it. These
-deferrals emit no unhealthy or recovery event. Already-downloaded videos
-can still be analyzed while downloads are paused.
+twenty-four hours if throttling persists. The tick that resumes probes
+one video and does not walk channel catalogues; the catalogue waits
+until that probe succeeds. A locally known id (an interrupted download
+or the backfill queue) is probed before any playlist listing. Workers
+and future ticks share the persisted cooldown; a successful probe resets
+it. These deferrals emit no unhealthy or recovery event. Idle analysis
+also stays quiet for 30 minutes after a cooldown elapses, so the
+freshness alarm does not fire in the gap before that probe.
+Already-downloaded videos can still be analyzed while downloads are paused.
 
 Members-only videos (`subscriber_only`, `unlisted_subscriber_only`,
 `premium_only`, `needs_auth`, `private`) are skipped at listing time — they

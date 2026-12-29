@@ -28,6 +28,7 @@ type ingestRun struct {
 	logFile                       *os.File
 	stdout, stderr                io.Writer
 	dry, spendLimited, deferred   bool
+	recovery                      bool
 	discoveryFailures             int
 	issues                        []string
 	feeds                         []channelFeed
@@ -88,6 +89,20 @@ parsed:
 
 	var downloads []string
 	if r.stage != analyzeStage {
+		state, readErr := readDownloadBackoff(r.state)
+		if readErr != nil {
+			r.issue("download cooldown check failed: " + readErr.Error())
+			return r.finish("could not read download cooldown")
+		}
+		if state.resumeProbe(time.Now()) {
+			// The request that earned this cooldown was a catalogue walk
+			// followed by a batch. Repeating that walk is what keeps the
+			// 429 in force. One video is the whole budget.
+			r.recovery = true
+			r.concurrency = 1
+			r.batch = 1
+			r.log("rate-limit recovery: one download probe, channel catalogue skipped")
+		}
 		downloads, err = r.discover()
 		if err != nil {
 			r.issue(fmt.Sprintf("download discovery failed: %v", err))
@@ -135,6 +150,16 @@ parsed:
 				r.log("idle analysis: %s", cooldown)
 			default:
 				r.issue("download cooldown check failed: " + cooldown)
+			}
+		}
+		if !r.deferred {
+			state, readErr := readDownloadBackoff(r.state)
+			if readErr != nil {
+				r.issue("download cooldown check failed: " + readErr.Error())
+			} else if state.inRecoveryGrace(time.Now(), downloadRecoveryGrace) {
+				r.deferred = true
+				r.log("idle analysis: YouTube cooldown elapsed %s ago; freshness waits for the recovery probe",
+					time.Since(state.Until).Truncate(time.Second))
 			}
 		}
 		if !r.deferred {

@@ -696,6 +696,55 @@ EOF
     [ ! -s "$BLURTER_LOG" ]
 }
 
+@test "staleness: a just-expired download cooldown waits for the recovery probe" {
+    channels_with "@quietchan"
+    set_last_ingest_days_ago 15
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --analyze
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"freshness waits for the recovery probe"* ]] || false
+    [[ "$output" != *"nothing ingested for"* ]] || false
+    [ ! -s "$BLURTER_LOG" ]
+}
+
+@test "staleness: a cooldown with no probe for hours is still unhealthy" {
+    channels_with "@quietchan"
+    set_last_ingest_days_ago 15
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 3 * 3600 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --analyze
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"nothing ingested for 15 days"* ]] || false
+}
+
+@test "rate-limit recovery probes one local id and does not walk YouTube" {
+    channels_with "@quietchan"
+    set_channel quietchan "CHAN1------"
+    set_playlist "PLAY1------"
+    export YOUTUBE_INGEST_QUEUE="$BATS_TEST_TMPDIR/backfill.ids"
+    printf '%s\n' "QIDPROBE---" > "$YOUTUBE_INGEST_QUEUE"
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"skipping the YouTube catalogue"* ]] || false
+    [[ "$output" != *"channel @"* ]] || false
+    [[ "$output" != *"PLAY1------"* ]] || false
+    [ -s "$ROOT/QIDPROBE---/.transcript/transcript.json" ]
+    [ ! -s "$ROOT/CHAN1------/.transcript/transcript.json" ]
+    [ ! -s "$ROOT/PLAY1------/.transcript/transcript.json" ]
+}
+
 @test "staleness: tracked channels producing nothing for too long is unhealthy" {
     channels_with "@quietchan"
     set_channel quietchan "OLD--------"
