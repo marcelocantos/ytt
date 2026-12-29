@@ -815,7 +815,7 @@ EOF
     run_ingest --download
 
     [ "$status" -eq 1 ]
-    ! grep -q "will retry" "$ROOT/.ingest.log"
+    ! grep -q "will retry" "$ROOT/.ingest.log" || false
     grep -q "after 1 attempt" "$ROOT/.ingest.log"
 }
 
@@ -834,7 +834,7 @@ EOF
     [ "$status" -eq 0 ]
     [[ "$output" == *"deferred"* ]] || false
     [[ "$output" != *"nothing ingested for"* ]] || false
-    ! grep -q "nothing ingested for" "$BLURTER_LOG"
+    ! grep -q "nothing ingested for" "$BLURTER_LOG" || false
 }
 
 @test "staleness: tracked channels producing nothing for too long is unhealthy" {
