@@ -386,9 +386,9 @@ func (r *ingestRun) controlInput(action string, input io.Reader) (string, int) {
 	return strings.TrimRight(string(out), "\n"), ingestExitCode(err)
 }
 
-// noteRecoveryGrace keeps freshness quiet for the short interval after a
-// cooldown elapses. A probe that fails for a reason other than 429 has not
-// renewed the cooldown, and the idle path is not the only caller.
+// noteRecoveryGrace keeps freshness quiet while a cooldown is still in
+// force and for the short interval after it elapses. A batch that analyzes
+// nothing is not idle, so this is not only the idle path's check.
 func (r *ingestRun) noteRecoveryGrace() {
 	if r.deferred {
 		return
@@ -398,10 +398,15 @@ func (r *ingestRun) noteRecoveryGrace() {
 		r.issue("download cooldown check failed: " + err.Error())
 		return
 	}
-	if state.inRecoveryGrace(time.Now(), downloadRecoveryGrace) {
+	now := time.Now()
+	switch {
+	case now.Before(state.Until):
+		r.deferred = true
+		r.log("idle analysis: YouTube download deferred until %s", state.Until.UTC().Format(time.RFC3339))
+	case state.inRecoveryGrace(now, downloadRecoveryGrace):
 		r.deferred = true
 		r.log("idle analysis: YouTube cooldown elapsed %s ago; freshness waits for the recovery probe",
-			time.Since(state.Until).Truncate(time.Second))
+			now.Sub(state.Until).Truncate(time.Second))
 	}
 }
 

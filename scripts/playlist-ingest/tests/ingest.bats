@@ -711,6 +711,24 @@ EOF
     [ ! -s "$BLURTER_LOG" ]
 }
 
+@test "staleness: analysis that lands nothing during an active cooldown stays quiet" {
+    channels_with "@quietchan"
+    set_last_ingest_days_ago 15
+    mkdir -p "$ROOT/PENDFAIL---/.transcript"
+    printf '%s\n' '{"video_id":"PENDFAIL---"}' > "$ROOT/PENDFAIL---/.transcript/transcript.json"
+    printf '%s\n' '{"id":"PENDFAIL---"}' > "$ROOT/PENDFAIL---/meta.json"
+    export MOCK_CLAUDE_FAIL="PENDFAIL---"
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now + 3600 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --analyze
+
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"YouTube download deferred until"* ]] || false
+    [[ "$output" != *"nothing ingested for"* ]] || false
+}
+
 @test "staleness: a cooldown with no probe for hours is still unhealthy" {
     channels_with "@quietchan"
     set_last_ingest_days_ago 15
@@ -858,6 +876,75 @@ EOF
     [ -s "$ROOT/CHANB------/.transcript/transcript.json" ]
 }
 
+@test "a playlist 429 leaves an unselected orphan directory in place" {
+    mkdir -p "$ROOT/ORPHANKEEP-" "$ROOT/REJECTED---"
+    printf 'junk\n' > "$ROOT/ORPHANKEEP-/meta.json"
+    printf 'junk\n' > "$ROOT/REJECTED---/meta.json"
+    printf '%s\n' "REJECTED---" >> "$ROOT/.download-failed"
+    channels_with "@a"
+    set_channel a "CHANA------"
+    export MOCK_YT_DLP_PLAYLIST_FAIL=429
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"orphan dirs from failed prior runs (queued for retry): ORPHANKEEP-"* ]] || false
+    [[ "$output" == *"YouTube download deferred until"* ]] || false
+    [[ "$output" != *"channel @"* ]] || false
+    [ -f "$ROOT/ORPHANKEEP-/meta.json" ]
+    [ ! -e "$ROOT/REJECTED---" ]
+}
+
+@test "a listing 429 during dry-run does not persist a cooldown" {
+    channels_with "@a"
+    set_channel a "CHANA------"
+    set_playlist ""
+    set_last_ingest_days_ago 3
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+    cp "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json" "$BATS_TEST_TMPDIR/backoff.before"
+    export MOCK_YT_DLP_PLAYLIST_FAIL=429
+
+    run_ingest --dry-run
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"dry run: would defer downloads after a listing rate limit"* ]] || false
+    [[ "$output" != *"channel @"* ]] || false
+    cmp "$BATS_TEST_TMPDIR/backoff.before" "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+    ! grep -q "ytt-ingest-download-stall" "$BLURTER_LOG" || false
+}
+
+@test "a playlist listing that exits 0 with HTTP 429 still stops discovery" {
+    channels_with "@a"
+    set_channel a "CHANA------"
+    set_playlist "PLAY1------"
+    export MOCK_YT_DLP_PLAYLIST_FAIL=429:0
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"YouTube download deferred until"* ]] || false
+    [[ "$output" != *"channel @"* ]] || false
+    [ ! -e "$ROOT/PLAY1------" ]
+    [ ! -e "$ROOT/CHANA------" ]
+}
+
+@test "a listing 429 past the first mebibyte still persists the cooldown" {
+    channels_with "@a"
+    set_channel a "CHANA------"
+    set_playlist ""
+    export MOCK_YT_DLP_PLAYLIST_FAIL=429:padded
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"YouTube download deferred until"* ]] || false
+    [[ "$output" != *"could not persist download cooldown"* ]] || false
+    [[ "$output" != *"channel @"* ]] || false
+    [ -s "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json" ]
+}
+
 @test "a channel listing 429 stops the rest of discovery" {
     channels_with "@a" "@b"
     set_channel a "CHANA------"
@@ -874,6 +961,22 @@ EOF
     [[ "$output" == *"YouTube download deferred until"* ]] || false
     [[ "$output" != *"channel @b:"* ]] || false
     [ ! -e "$ROOT/CHANB------/.transcript/transcript.json" ]
+}
+
+@test "a channel listing that exits 0 with HTTP 429 still stops discovery" {
+    channels_with "@a" "@b"
+    set_channel a "CHANA------"
+    set_channel b "CHANB------"
+    set_playlist ""
+    export MOCK_YT_DLP_CHANNEL_429="a:0"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"YouTube download deferred until"* ]] || false
+    [[ "$output" != *"channel @b:"* ]] || false
+    [ ! -e "$ROOT/CHANB------" ]
+    [ -s "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json" ]
 }
 
 @test "a failed recovery probe during the grace period does not raise freshness" {

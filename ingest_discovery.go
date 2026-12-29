@@ -138,6 +138,9 @@ func (r *ingestRun) discover() ([]string, error) {
 		}
 	}
 	if probe {
+		if err := r.reclaimSelectedOrphans([]string{r.probe}); err != nil {
+			return nil, err
+		}
 		return []string{r.probe}, nil
 	}
 
@@ -184,6 +187,9 @@ func (r *ingestRun) discover() ([]string, error) {
 		r.log("download batch cap: taking %d of %d pending fetches", r.batch, len(downloads))
 		downloads = downloads[:r.batch]
 	}
+	if err := r.reclaimSelectedOrphans(downloads); err != nil {
+		return nil, err
+	}
 	return downloads, nil
 }
 
@@ -213,6 +219,9 @@ func (r *ingestRun) sweepOrphans(processed, rejected map[string]bool) ([]string,
 				continue
 			}
 			orphans = append(orphans, id)
+			// Keep the directory until this id is selected. A listing that
+			// stops, or a batch cap, would otherwise discard the only copy.
+			continue
 		}
 		if !r.dry {
 			if err := os.RemoveAll(path); err != nil {
@@ -221,6 +230,31 @@ func (r *ingestRun) sweepOrphans(processed, rejected map[string]bool) ([]string,
 		}
 	}
 	return orphans, nil
+}
+
+// reclaimSelectedOrphans removes an incomplete directory only once its id
+// is in this run's download batch, so the retry starts from an empty dir.
+func (r *ingestRun) reclaimSelectedOrphans(selected []string) error {
+	if r.dry {
+		return nil
+	}
+	for _, id := range selected {
+		path := filepath.Join(r.root, id)
+		st, err := os.Stat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if !st.IsDir() || downloadComplete(path) {
+			continue
+		}
+		if err := os.RemoveAll(path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *ingestRun) listingID(line string, rejected map[string]bool) (string, error) {
@@ -249,11 +283,15 @@ func (r *ingestRun) discoverPlaylist(processed, rejected map[string]bool) ([]str
 	out, err := cmd.Output()
 	var pending []string
 	count := 0
+	fallback := ""
 	if err != nil {
-		diag := commandDiagnostic(&stderr, err.Error())
-		if stop := r.stopIfRateLimited(diag); stop != nil {
-			return nil, stop
-		}
+		fallback = err.Error()
+	}
+	diag := commandDiagnostic(&stderr, fallback)
+	if stop := r.stopIfRateLimited(diag); stop != nil {
+		return nil, stop
+	}
+	if err != nil {
 		r.discoveryFailures++
 		r.issue(fmt.Sprintf("playlist enumeration FAILED (rc=%d); playlist skipped this run: %s",
 			ingestExitCode(err), diag))
@@ -286,11 +324,20 @@ func (r *ingestRun) listingStopped(err error) (bool, error) {
 }
 
 func (r *ingestRun) stopIfRateLimited(diagnostic string) error {
-	if !youtubeRateLimit.MatchString(diagnostic) {
+	match := youtubeRateLimit.FindString(diagnostic)
+	if match == "" {
 		return nil
 	}
-	out, rc := r.controlInput("download-failure", strings.NewReader(diagnostic))
-	if rc != 0 && rc != ingestDeferred {
+	// Dry-run must not write the shared cooldown or send a stall notice.
+	// The controller reads only the first mebibyte, so it is given the
+	// match itself. Exit 0 means that match was not persisted.
+	if r.dry {
+		r.deferred = true
+		r.log("dry run: would defer downloads after a listing rate limit (%s)", match)
+		return errListingRateLimit
+	}
+	out, rc := r.controlInput("download-failure", strings.NewReader(match))
+	if rc != ingestDeferred {
 		return fmt.Errorf("could not persist download cooldown: %s", out)
 	}
 	r.deferred = true
@@ -456,13 +503,13 @@ func (r *ingestRun) discoverChannel(marker, handle, feed string, processed, reje
 		seen[id] = true
 		return false, nil
 	})
+	// An intentional early stop returns 0, and a 429 can exit 0. The
+	// diagnostic decides, not the status.
+	if stop := r.stopIfRateLimited(commandDiagnostic(&stderr, "")); stop != nil {
+		return stop
+	}
 	if err != nil {
 		return fmt.Errorf("channel @%s: %w", handle, err)
-	}
-	if rc != 0 {
-		if stop := r.stopIfRateLimited(commandDiagnostic(&stderr, "")); stop != nil {
-			return stop
-		}
 	}
 	if rc == 0 {
 		fmt.Fprint(r.stderr, stderr.String())

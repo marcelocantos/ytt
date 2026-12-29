@@ -70,10 +70,22 @@ handle_for() {
 
 if [[ "$URL" == *playlist?list=* || "$URL" == *playlist*list=* ]]; then
     # Playlist listing.
-    if [[ "${MOCK_YT_DLP_PLAYLIST_FAIL:-}" == "429" ]]; then
-        echo "ERROR: HTTP Error 429: Too Many Requests" >&2
-        exit 1
-    fi
+    case "${MOCK_YT_DLP_PLAYLIST_FAIL:-}" in
+        429)
+            echo "ERROR: HTTP Error 429: Too Many Requests" >&2
+            exit 1
+            ;;
+        429:0)
+            echo "ERROR: HTTP Error 429: Too Many Requests" >&2
+            exit 0
+            ;;
+        429:padded)
+            # The 429 sits past the first mebibyte the controller reads.
+            dd if=/dev/zero bs=1024 count=1025 2>/dev/null | tr '\0' 'x' >&2
+            printf '\nERROR: HTTP Error 429: Too Many Requests\n' >&2
+            exit 1
+            ;;
+    esac
     if [[ -n "${MOCK_YT_DLP_PLAYLIST_FAIL:-}" ]]; then
         echo "mock yt-dlp: forced playlist failure" >&2
         exit 1
@@ -87,6 +99,10 @@ elif [[ "$URL" == *@*/videos* || "$URL" == */channel/*/videos* ]]; then
     if [[ ",${MOCK_YT_DLP_CHANNEL_429:-}," == *",$handle,"* ]]; then
         echo "ERROR: HTTP Error 429: Too Many Requests" >&2
         exit 1
+    fi
+    if [[ ",${MOCK_YT_DLP_CHANNEL_429:-}," == *",$handle:0,"* ]]; then
+        echo "ERROR: HTTP Error 429: Too Many Requests" >&2
+        exit 0
     fi
     if [[ ",${MOCK_YT_DLP_CHANNEL_FAIL:-}," == *",$handle,"* ]]; then
         echo "mock yt-dlp: forced channel failure for @$handle" >&2
