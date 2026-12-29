@@ -88,3 +88,102 @@ func TestSinceLessRenewalAdoptsOldLivenessStamp(t *testing.T) {
 		t.Fatal("alert was not recorded")
 	}
 }
+
+func TestInFlightSuccessDoesNotAdoptOldLiveness(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 29, 20, 0, 0, 0, time.UTC)
+	stamp := now.Add(-8 * 24 * time.Hour)
+	if err := os.WriteFile(filepath.Join(dir, "last-ingest"), []byte(strconv.FormatInt(stamp.Unix(), 10)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(downloadBackoff{
+		Until: now.Add(time.Hour), Delay: downloadBackoffMaximum, Probe: "QIDPROBE---",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "download-backoff.json"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := controlDownload(dir, "download-succeeded", nil, now, func(recovered bool) bool {
+		t.Error("reported recovery")
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.Since.Equal(now) {
+		t.Fatalf("since = %s, want success time %s", state.Since, now)
+	}
+	if state.Probe != "QIDPROBE---" {
+		t.Fatalf("probe = %q", state.Probe)
+	}
+	later := state.Until.Add(time.Second)
+	state, err = controlDownload(dir, "download-failure", strings.NewReader("HTTP Error 429"), later, func(bool) bool {
+		t.Error("stall reported")
+		return true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !state.Since.Equal(now) {
+		t.Fatalf("since = %s, want success time %s", state.Since, now)
+	}
+	if state.Alerted {
+		t.Fatal("stall alerted after a recent download")
+	}
+}
+
+func TestMalformedLivenessPreservesCooldown(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 29, 20, 0, 0, 0, time.UTC)
+	if err := os.WriteFile(filepath.Join(dir, "last-ingest"), []byte("nope\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(downloadBackoff{Until: now.Add(-time.Minute), Delay: downloadBackoffMaximum})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "download-backoff.json"), body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := controlDownload(dir, "download-failure", strings.NewReader("HTTP Error 429"), now, func(bool) bool {
+		t.Error("stall reported from a malformed stamp")
+		return true
+	})
+	if err == nil {
+		t.Fatal("expected liveness error")
+	}
+	if !state.Until.Equal(now.Add(downloadBackoffMaximum)) {
+		t.Fatalf("until = %s, cooldown was not kept", state.Until)
+	}
+	if !state.Since.Equal(now) {
+		t.Fatalf("since = %s, want %s", state.Since, now)
+	}
+	saved, err := os.ReadFile(filepath.Join(dir, "download-backoff.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got downloadBackoff
+	if err := json.Unmarshal(saved, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Until.Equal(state.Until) {
+		t.Fatalf("persisted until = %s, want %s", got.Until, state.Until)
+	}
+}
+
+func TestRateLimitRecordsProbeID(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	t.Setenv("YOUTUBE_INGEST_PROBE_ID", "QIDPROBE---")
+	state, err := controlDownload(dir, "download-failure", strings.NewReader("HTTP Error 429"), now, nil)
+	if err != nil || state.Probe != "QIDPROBE---" {
+		t.Fatalf("%+v, %v", state, err)
+	}
+	t.Setenv("YOUTUBE_INGEST_PROBE_ID", "not-an-id")
+	state, err = controlDownload(dir, "download-failure", strings.NewReader("HTTP Error 429"), now, nil)
+	if err != nil || state.Probe != "QIDPROBE---" {
+		t.Fatalf("probe changed while cooldown active: %+v, %v", state, err)
+	}
+}

@@ -94,24 +94,51 @@ func (r *ingestRun) discover() ([]string, error) {
 		r.log("queue=%s pending=%d", queuePath, len(queue))
 	}
 	var playlist []string
-	local := len(orphans) > 0 || len(queue) > 0
+	// Eligibility is the same predicate the download loop applies later.
+	// Counting a rejected or junk queue row as "local" would skip the
+	// playlist forever and then download nothing.
+	probe := r.recovery && r.downloadable(r.probe, processed, rejected)
+	local := false
+	if !probe {
+		for _, ids := range [][]string{orphans, queue} {
+			for _, id := range ids {
+				if r.downloadable(id, processed, rejected) {
+					local = true
+					break
+				}
+			}
+			if local {
+				break
+			}
+		}
+	}
 	switch {
+	case probe:
+		r.log("rate-limit recovery: probing %s, the video that was throttled", r.probe)
 	case r.recovery && local:
 		r.log("rate-limit recovery: probing a local id, skipping the YouTube catalogue")
 	default:
 		if r.recovery {
-			r.log("rate-limit recovery: no local id; one playlist listing, channel catalogue skipped")
+			r.log("rate-limit recovery: no local id; one playlist listing")
 		}
 		playlist, err = r.discoverPlaylist(processed, rejected)
 		if err != nil {
 			return nil, err
 		}
+		channelDir := filepath.Join(r.root, ".channels")
 		if !r.recovery {
-			channelDir := filepath.Join(r.root, ".channels")
-			if err := r.discoverChannels(channelDir, processed, rejected); err != nil {
+			if err := r.discoverChannels(channelDir, processed, rejected, false); err != nil {
+				return nil, err
+			}
+		} else if !r.hasDownloadable(playlist, processed, rejected) {
+			r.log("rate-limit recovery: playlist has nothing to probe; listing channels until one video")
+			if err := r.discoverChannels(channelDir, processed, rejected, true); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if probe {
+		return []string{r.probe}, nil
 	}
 
 	sources := [][]string{playlist, queue}
@@ -245,7 +272,20 @@ func (r *ingestRun) discoverPlaylist(processed, rejected map[string]bool) ([]str
 	return pending, nil
 }
 
-func (r *ingestRun) discoverChannels(dir string, processed, rejected map[string]bool) error {
+func (r *ingestRun) downloadable(id string, processed, rejected map[string]bool) bool {
+	return ingestVideoID.MatchString(id) && !processed[id] && !rejected[id] && !downloadComplete(filepath.Join(r.root, id))
+}
+
+func (r *ingestRun) hasDownloadable(ids []string, processed, rejected map[string]bool) bool {
+	for _, id := range ids {
+		if r.downloadable(id, processed, rejected) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *ingestRun) discoverChannels(dir string, processed, rejected map[string]bool, stopAtFirst bool) error {
 	if !isRegularFile(r.channels) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -296,8 +336,12 @@ func (r *ingestRun) discoverChannels(dir string, processed, rejected map[string]
 			path = "channel/" + handle
 		}
 		feed := "https://www.youtube.com/" + path + "/videos"
+		before := len(r.feeds)
 		if err := r.discoverChannel(filepath.Join(dir, handle), handle, feed, processed, rejected); err != nil {
 			return err
+		}
+		if stopAtFirst && len(r.feeds) > before {
+			return nil
 		}
 	}
 	return nil

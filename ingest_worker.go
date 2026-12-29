@@ -143,6 +143,7 @@ func (w *ingestWorker) log(format string, args ...any) {
 
 func (w *ingestWorker) control(action string, input io.Reader) int {
 	cmd := exec.Command(w.ytt, "ingest-control", action)
+	cmd.Env = replaceEnv(os.Environ(), "YOUTUBE_INGEST_PROBE_ID", w.id)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = input, w.logFile, w.logFile
 	rc := ingestExitCode(cmd.Run())
 	if rc == ingestDeferred {

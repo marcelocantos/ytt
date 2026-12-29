@@ -745,6 +745,98 @@ EOF
     [ ! -s "$ROOT/PLAY1------/.transcript/transcript.json" ]
 }
 
+@test "rate-limit recovery ignores ineligible queue entries and lists the playlist" {
+    channels_with "@quietchan"
+    set_playlist "PLAY1------"
+    export YOUTUBE_INGEST_QUEUE="$BATS_TEST_TMPDIR/backfill.ids"
+    printf '%s\n' "not-an-id" "REJECTED---" > "$YOUTUBE_INGEST_QUEUE"
+    printf '%s\n' "REJECTED---" >> "$ROOT/.download-failed"
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"one playlist listing"* ]] || false
+    [[ "$output" != *"skipping the YouTube catalogue"* ]] || false
+    [ -s "$ROOT/PLAY1------/.transcript/transcript.json" ]
+    [ ! -e "$ROOT/REJECTED---" ]
+}
+
+@test "rate-limit recovery probes the throttled video before the queue" {
+    channels_with "@quietchan"
+    set_playlist "PLAY1------"
+    export YOUTUBE_INGEST_QUEUE="$BATS_TEST_TMPDIR/backfill.ids"
+    printf '%s\n' "OTHERID----" > "$YOUTUBE_INGEST_QUEUE"
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000, probe: "QIDPROBE---"}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"probing QIDPROBE---, the video that was throttled"* ]] || false
+    [[ "$output" != *"PLAY1------"* ]] || false
+    [ -s "$ROOT/QIDPROBE---/.transcript/transcript.json" ]
+    [ ! -e "$ROOT/OTHERID----/.transcript/transcript.json" ]
+}
+
+@test "rate-limit recovery lists one channel when nothing else is waiting" {
+    channels_with "@a" "@b"
+    set_channel a "CHANA------"
+    set_channel b "CHANB------"
+    set_playlist ""
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --download
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"listing channels until one video"* ]] || false
+    [[ "$output" == *"channel @a:"* ]] || false
+    [[ "$output" != *"channel @b:"* ]] || false
+    [ -s "$ROOT/CHANA------/.transcript/transcript.json" ]
+    [ ! -e "$ROOT/CHANB------/.transcript/transcript.json" ]
+}
+
+@test "rate-limit recovery does not retry a transient fetch" {
+    channels_with "@quietchan"
+    set_playlist "PLAY1------"
+    export YOUTUBE_INGEST_QUEUE="$BATS_TEST_TMPDIR/backfill.ids"
+    printf '%s\n' "QIDPROBE---" > "$YOUTUBE_INGEST_QUEUE"
+    export YOUTUBE_INGEST_FETCH_RETRIES=5
+    export MOCK_YTT_FAIL="QIDPROBE---"
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest --download
+
+    [ "$status" -eq 1 ]
+    ! grep -q "will retry" "$ROOT/.ingest.log"
+    grep -q "after 1 attempt" "$ROOT/.ingest.log"
+}
+
+@test "a recovery probe that is rate-limited again does not raise the freshness alarm" {
+    channels_with "@quietchan"
+    set_last_ingest_days_ago 15
+    export YOUTUBE_INGEST_QUEUE="$BATS_TEST_TMPDIR/backfill.ids"
+    printf '%s\n' "QIDPROBE---" > "$YOUTUBE_INGEST_QUEUE"
+    export MOCK_YTT_RATE_LIMIT="QIDPROBE---"
+    mkdir -p "$YOUTUBE_INGEST_STATE_DIR"
+    jq -n '{until: (now - 60 | todate), delay: 86400000000000}' \
+        > "$YOUTUBE_INGEST_STATE_DIR/download-backoff.json"
+
+    run_ingest
+
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"deferred"* ]] || false
+    [[ "$output" != *"nothing ingested for"* ]] || false
+    ! grep -q "nothing ingested for" "$BLURTER_LOG"
+}
+
 @test "staleness: tracked channels producing nothing for too long is unhealthy" {
     channels_with "@quietchan"
     set_channel quietchan "OLD--------"

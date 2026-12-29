@@ -79,9 +79,11 @@ Agent tips:
     captions, members-only, private/unavailable). Transient IO, empty
     stderr and timeouts retry and do not poison the ID. HTTP 429 stops the
     batch and persists a shared 6-hour cooldown, then 12 and at most 24 hours
-    if throttling persists. The tick that resumes probes one video and skips
-    the channel catalogue until that probe succeeds. Deferred ticks emit no
-    problem or recovery.
+    if throttling persists. The tick that resumes makes one fetch of one
+    video: the throttled id, else one eligible local id, else one playlist
+    listing, else channels until one video. Deferred ticks do not raise the
+    freshness alarm. A stall of 48 hours notifies, and the download that
+    ends it notifies recovery.
     Members-only
     (`subscriber_only` and kin) is skipped at listing so it never takes a
     paced download slot.

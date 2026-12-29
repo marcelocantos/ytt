@@ -15,9 +15,25 @@ import (
 
 const watchdogExpired = 124
 
+func replaceEnv(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if !strings.HasPrefix(entry, prefix) {
+			out = append(out, entry)
+		}
+	}
+	return append(out, prefix+value)
+}
+
 func (r *ingestRun) fanout(stage string, workers int, ids []string) int {
 	cmd := r.timed(r.watchdog, "xargs", "-n", "1", "-P", strconv.Itoa(workers),
 		r.self, "ingest-worker", "--"+stage, "--")
+	if r.recovery && stage == downloadStage {
+		// One probe is one fetch. The default of three attempts would spend
+		// the rate-limit budget the cooldown exists to protect.
+		cmd.Env = replaceEnv(cmd.Env, "YOUTUBE_INGEST_FETCH_RETRIES", "1")
+	}
 	cmd.Stdin = strings.NewReader(strings.Join(ids, "\n") + "\n")
 	cmd.Stdout, cmd.Stderr = r.stdout, r.stderr
 	return ingestExitCode(cmd.Run())

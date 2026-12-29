@@ -49,6 +49,9 @@ type downloadBackoff struct {
 	Delay   time.Duration `json:"delay"`
 	Since   time.Time     `json:"since,omitzero"`
 	Alerted bool          `json:"alerted,omitempty"`
+	// Probe is the video whose fetch earned this cooldown. The resume tick
+	// retries it before listing anything.
+	Probe string `json:"probe,omitempty"`
 }
 
 // ingest-control owns the scripts' shared cooldown. A 429 pauses the source,
@@ -73,11 +76,15 @@ func cmdIngestControl(args []string, stdin io.Reader, stdout, stderr io.Writer) 
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "ytt ingest-control: %v\n", err)
-		return 1
 	}
+	// A liveness-stamp error still leaves the cooldown in force. Return the
+	// deferral so the rest of the batch stops, instead of discarding the pause.
 	if args[0] != "download-succeeded" && now.Before(state.Until) {
 		fmt.Fprintf(stdout, "YouTube download deferred until %s after HTTP 429\n", state.Until.UTC().Format(time.RFC3339))
 		return ingestDeferred
+	}
+	if err != nil {
+		return 1
 	}
 	return 0
 }
@@ -119,18 +126,21 @@ func controlDownload(dir, action string, input io.Reader, now time.Time, report 
 	}
 	previous := state
 	active := now.Before(state.Until)
+	var livenessErr error
 	if action == "download-succeeded" {
 		if !state.Alerted || (report != nil && report(true)) {
 			state.Alerted = false
-			state.Since = time.Time{}
 			// An in-flight success ends the stall but leaves an active
 			// cooldown in force, so other workers do not resume early.
+			// Since stays at this success: clearing it would look like a
+			// legacy record, and the next 429 would adopt last-ingest.
 			if !active {
 				if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 					return state, err
 				}
 				return downloadBackoff{}, nil
 			}
+			state.Since = now
 		}
 	} else {
 		if limited && !active {
@@ -143,13 +153,19 @@ func controlDownload(dir, action string, input io.Reader, now time.Time, report 
 				// every cooldown. A renewal of that record is already a
 				// stall; date it from the last successful ingest.
 				if adopted {
-					if stamp := readLivenessUnix(filepath.Join(dir, "last-ingest")); stamp > 0 {
+					stamp, err := readLivenessUnix(filepath.Join(dir, "last-ingest"))
+					if err != nil {
+						livenessErr = err
+					} else if stamp > 0 {
 						started := time.Unix(stamp, 0)
 						if now.Sub(started) >= downloadStallThreshold {
 							state.Since = started
 						}
 					}
 				}
+			}
+			if id := strings.TrimSpace(os.Getenv("YOUTUBE_INGEST_PROBE_ID")); ingestVideoID.MatchString(id) {
+				state.Probe = id
 			}
 		}
 		if now.Before(state.Until) && state.Delay > downloadBackoffInitial &&
@@ -159,7 +175,7 @@ func controlDownload(dir, action string, input io.Reader, now time.Time, report 
 		}
 	}
 	if state == previous {
-		return state, nil
+		return state, livenessErr
 	}
 	data, err = json.Marshal(state)
 	if err != nil {
@@ -180,7 +196,7 @@ func controlDownload(dir, action string, input io.Reader, now time.Time, report 
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return state, err
 	}
-	return state, nil
+	return state, livenessErr
 }
 
 func readDownloadBackoff(dir string) (downloadBackoff, error) {
@@ -214,16 +230,20 @@ func (s downloadBackoff) inRecoveryGrace(now time.Time, grace time.Duration) boo
 	return now.Sub(s.Until) < grace
 }
 
-func readLivenessUnix(path string) int64 {
+func readLivenessUnix(path string) (int64, error) {
 	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("reading liveness stamp: %w", err)
 	}
-	stamp, err := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
+	text := strings.TrimSpace(string(data))
+	stamp, err := strconv.ParseInt(text, 10, 64)
 	if err != nil || stamp <= 0 {
-		return 0
+		return 0, fmt.Errorf("liveness stamp is not a positive unix time")
 	}
-	return stamp
+	return stamp, nil
 }
 
 func reportDownloadStall(recovered bool) error {

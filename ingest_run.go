@@ -29,6 +29,7 @@ type ingestRun struct {
 	stdout, stderr                io.Writer
 	dry, spendLimited, deferred   bool
 	recovery                      bool
+	probe                         string
 	discoveryFailures             int
 	issues                        []string
 	feeds                         []channelFeed
@@ -99,6 +100,7 @@ parsed:
 			// followed by a batch. Repeating that walk is what keeps the
 			// 429 in force. One video is the whole budget.
 			r.recovery = true
+			r.probe = state.Probe
 			r.concurrency = 1
 			r.batch = 1
 			r.log("rate-limit recovery: one download probe, channel catalogue skipped")
@@ -196,7 +198,7 @@ parsed:
 		} else {
 			r.log("index refreshed")
 		}
-	} else if r.stage != downloadStage && !r.spendLimited {
+	} else if r.stage != downloadStage && !r.spendLimited && !r.deferred {
 		r.checkStaleness(stamp)
 	}
 	if runRC != 0 && len(r.issues) == 0 {
